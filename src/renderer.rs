@@ -442,7 +442,7 @@ impl D2DRenderer {
                     if s.is_empty() {
                         line.push(' ');
                     } else {
-                        line.push_str(s);
+                        line.push_str(&s);
                     }
                 }
             }

@@ -603,15 +603,15 @@ impl AppState {
     }
 
     pub fn poll_background_results(&mut self) {
-        if let Some(term) = self.terminal.as_ref() {
-            if let Ok(mut g) = term.pending_cd.lock() {
-                if let Some(dir) = g.take() {
-                    let cfg = self.settings.clone();
-                    let fq = self.filter_query.clone();
-                    self.tab_mut().active_mut().navigate(dir, &cfg, &fq);
-                    self.path_input = self.tab().active().dir.to_string_lossy().into_owned();
-                }
-            }
+        let pending_dir = self
+            .terminal
+            .as_ref()
+            .and_then(|term| term.pending_cd.lock().ok().and_then(|mut g| g.take()));
+        if let Some(dir) = pending_dir {
+            let cfg = self.settings.clone();
+            let fq = self.filter_query.clone();
+            self.tab_mut().active_mut().navigate(dir, &cfg, &fq);
+            self.path_input = self.tab().active().dir.to_string_lossy().into_owned();
         }
         if let Ok(mut g) = self.sha_result.lock() {
             if let Some((_, hash)) = g.take() {

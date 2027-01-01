@@ -305,7 +305,7 @@ pub fn trash_path(path: &Path) -> Result<(), String> {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(wide.as_ptr()),
         pTo: PCWSTR::null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16,
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
         fAnyOperationsAborted: false.into(),
         hNameMappings: core::ptr::null_mut(),
         lpszProgressTitle: PCWSTR::null(),
