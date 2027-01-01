@@ -353,10 +353,11 @@ fn scroll_pane_to_y(app: &mut AppState, is_right: bool, y: f32) {
         layout.left_pane_rect
     };
     let settings = app.settings.clone();
+    let tab = app.tab_mut();
     let pane = if is_right {
-        app.tab_mut().right.as_mut().unwrap_or(&mut app.tab_mut().left)
+        tab.right.as_mut().unwrap_or(&mut tab.left)
     } else {
-        &mut app.tab_mut().left
+        &mut tab.left
     };
     let track_top = rect.y + LIST_HEADER_H + 4.0;
     let track_h = (rect.y + rect.h - track_top - 6.0).max(20.0);
