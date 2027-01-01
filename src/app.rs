@@ -468,7 +468,7 @@ impl AppState {
         let path_input = initial_dir.to_string_lossy().into_owned();
         let animations_enabled = query_windows_animations_enabled();
         let watcher = DirWatcher::watch(&initial_dir, hwnd);
-        let mut s = Self {
+        let s = Self {
             hwnd,
             dpi,
             width: 1240.0,
@@ -842,8 +842,9 @@ impl AppState {
             if !anim_on {
                 pane.scroll_y = pane.scroll_target_y;
             }
+            let need = anim_on && (pane.scroll_target_y - pane.scroll_y).abs() > 0.5;
             self.refresh_info_snippet();
-            return anim_on && (pane.scroll_target_y - pane.scroll_y).abs() > 0.5;
+            return need;
         }
         false
     }
