@@ -22,7 +22,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 
 #[derive(Clone, Copy)]
@@ -70,7 +71,6 @@ impl Theme {
             folder_hi: rgb(0x99, 0xc1, 0xf1),
             scroll_thumb: rgba(0x00, 0x00, 0x00, 0.22),
             scroll_hover: rgba(0x00, 0x00, 0x00, 0.42),
-            // Age buckets: <24h green, <7d mint, <90d cyan (matches screenshot), <1y amber, >=1y neutral
             age_bg: [
                 rgb(0x99, 0xe9, 0xb2),
                 rgb(0xa3, 0xed, 0xd8),
@@ -212,7 +212,8 @@ impl D2DRenderer {
 
         let make_font = |family: PCWSTR,
                          size: f32,
-                         weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT|
+                         weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+                         ellipsis: bool|
          -> windows::core::Result<IDWriteTextFormat> {
             let fmt = unsafe {
                 dwrite.CreateTextFormat(
@@ -228,21 +229,31 @@ impl D2DRenderer {
             unsafe {
                 let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                if ellipsis {
+                    if let Ok(sign) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                        let trimming = DWRITE_TRIMMING {
+                            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                            delimiter: 0,
+                            delimiterCount: 0,
+                        };
+                        let _ = fmt.SetTrimming(&trimming, &sign);
+                    }
+                }
             }
             Ok(fmt)
         };
 
         let ui_family = w!("Segoe UI Variable Text");
-        let font_ui = make_font(ui_family, 13.0, DWRITE_FONT_WEIGHT_NORMAL)
-            .or_else(|_| make_font(w!("Segoe UI"), 13.0, DWRITE_FONT_WEIGHT_NORMAL))?;
-        let font_semi = make_font(ui_family, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)
-            .or_else(|_| make_font(w!("Segoe UI"), 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD))?;
-        let font_section = make_font(ui_family, 11.0, DWRITE_FONT_WEIGHT_BOLD)
-            .or_else(|_| make_font(w!("Segoe UI"), 11.0, DWRITE_FONT_WEIGHT_BOLD))?;
-        let font_small = make_font(ui_family, 12.0, DWRITE_FONT_WEIGHT_NORMAL)
-            .or_else(|_| make_font(w!("Segoe UI"), 12.0, DWRITE_FONT_WEIGHT_NORMAL))?;
-        let font_mono = make_font(w!("Cascadia Mono"), 12.0, DWRITE_FONT_WEIGHT_NORMAL)
-            .or_else(|_| make_font(w!("Consolas"), 12.0, DWRITE_FONT_WEIGHT_NORMAL))?;
+        let font_ui = make_font(ui_family, 13.0, DWRITE_FONT_WEIGHT_NORMAL, true)
+            .or_else(|_| make_font(w!("Segoe UI"), 13.0, DWRITE_FONT_WEIGHT_NORMAL, true))?;
+        let font_semi = make_font(ui_family, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, true)
+            .or_else(|_| make_font(w!("Segoe UI"), 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, true))?;
+        let font_section = make_font(ui_family, 11.0, DWRITE_FONT_WEIGHT_BOLD, false)
+            .or_else(|_| make_font(w!("Segoe UI"), 11.0, DWRITE_FONT_WEIGHT_BOLD, false))?;
+        let font_small = make_font(ui_family, 12.0, DWRITE_FONT_WEIGHT_NORMAL, true)
+            .or_else(|_| make_font(w!("Segoe UI"), 12.0, DWRITE_FONT_WEIGHT_NORMAL, true))?;
+        let font_mono = make_font(w!("Cascadia Mono"), 12.0, DWRITE_FONT_WEIGHT_NORMAL, false)
+            .or_else(|_| make_font(w!("Consolas"), 12.0, DWRITE_FONT_WEIGHT_NORMAL, false))?;
 
         let brush = unsafe { rt.CreateSolidColorBrush(&rgb(0, 0, 0), None)? };
 
@@ -321,8 +332,9 @@ impl D2DRenderer {
             self.fill_rect(RectF { x: rrect.x, y: rrect.y, w: 1.0, h: rrect.h }, theme.border);
         }
 
+        app.sha_btn_rect = None;
         if let Some(ir) = layout.info_rect {
-            self.draw_info_panel(app, ir, layout.sha_btn_rect, &theme, &dir_sizes);
+            self.draw_info_panel(app, ir, &theme, &dir_sizes);
         }
         if let Some(fr) = layout.filter_rect {
             self.draw_filter_bar(app, fr, &theme);
@@ -371,15 +383,10 @@ impl D2DRenderer {
             } else if hovered {
                 self.fill_round(rect, 7.0, t.hover);
             }
-            self.draw_vec_icon(
-                icon,
-                25.0,
-                y + SIDEBAR_ROW_H * 0.5,
-                if active { t.accent } else { t.dim },
-            );
+            self.draw_vec_icon(icon, 25.0, y + SIDEBAR_ROW_H * 0.5, if active { t.accent } else { t.dim });
             self.draw_text(
                 name,
-                RectF { x: 42.0, y, w: row_w - 38.0, h: SIDEBAR_ROW_H },
+                RectF { x: 42.0, y, w: (row_w - 38.0).max(20.0), h: SIDEBAR_ROW_H },
                 if active { &self.font_semi } else { &self.font_ui },
                 t.text,
                 Align::Left,
@@ -404,7 +411,7 @@ impl D2DRenderer {
                     self.fill_round(rect, 7.0, t.hover);
                 }
                 self.draw_vec_icon(VecIcon::Pin, 25.0, y + SIDEBAR_ROW_H * 0.5, t.accent);
-                self.draw_text(&label, RectF { x: 42.0, y, w: row_w - 38.0, h: SIDEBAR_ROW_H }, &self.font_ui, t.text, Align::Left);
+                self.draw_text(&label, RectF { x: 42.0, y, w: (row_w - 38.0).max(20.0), h: SIDEBAR_ROW_H }, &self.font_ui, t.text, Align::Left);
                 app.sidebar_items.push(SidebarItem { label, path, section: 1, rect });
                 y += SIDEBAR_ROW_H + 2.0;
             }
@@ -429,7 +436,7 @@ impl D2DRenderer {
                 self.fill_round(rect, 7.0, t.hover);
             }
             self.draw_vec_icon(VecIcon::Drive, 25.0, y + SIDEBAR_ROW_H * 0.5, if active { t.accent } else { t.dim });
-            self.draw_text(&label, RectF { x: 42.0, y, w: row_w - 38.0, h: SIDEBAR_ROW_H }, &self.font_ui, t.text, Align::Left);
+            self.draw_text(&label, RectF { x: 42.0, y, w: (row_w - 38.0).max(20.0), h: SIDEBAR_ROW_H }, &self.font_ui, t.text, Align::Left);
             app.sidebar_items.push(SidebarItem { label, path: drv.clone(), section: 2, rect });
             y += SIDEBAR_ROW_H + 2.0;
         }
@@ -446,7 +453,6 @@ impl D2DRenderer {
         self.draw_vec_button(layout.btn_fwd, VecIcon::Forward, false, mx, my, t);
         self.draw_vec_button(layout.btn_up, VecIcon::Up, false, mx, my, t);
 
-        // Clickable Adwaita Breadcrumb Pill Bar
         let pr = layout.path_rect;
         if app.focus == FocusArea::PathBar {
             self.fill_round(pr, 8.0, t.view_bg);
@@ -505,14 +511,7 @@ impl D2DRenderer {
         self.draw_vec_button(layout.btn_term, VecIcon::Terminal, app.term_open, mx, my, t);
         self.draw_vec_button(layout.btn_split, VecIcon::Split, app.tab().right.is_some(), mx, my, t);
         self.draw_vec_button(layout.btn_info, VecIcon::Info, app.info_open, mx, my, t);
-        self.draw_vec_button(
-            layout.btn_theme,
-            if app.settings.dark_mode { VecIcon::Sun } else { VecIcon::Moon },
-            false,
-            mx,
-            my,
-            t,
-        );
+        self.draw_vec_button(layout.btn_theme, if app.settings.dark_mode { VecIcon::Sun } else { VecIcon::Moon }, false, mx, my, t);
         self.draw_vec_button(
             layout.btn_view,
             match app.settings.view_mode {
@@ -587,7 +586,6 @@ impl D2DRenderer {
             ViewMode::Grid => self.draw_grid_view(pane, rect, settings.icon_size, t, mx, my),
         }
 
-        // Thin rounded overlay scrollbar
         let max_s = pane.max_scroll(rect, settings);
         if max_s > 0.0 {
             let track_top = rect.y + if pane.effective_mode(settings) == ViewMode::List { LIST_HEADER_H + 4.0 } else { 6.0 };
@@ -621,23 +619,64 @@ impl D2DRenderer {
         self.fill_rect(RectF { x: rect.x, y: hy, w: rect.w, h: LIST_HEADER_H }, t.view_bg);
         self.fill_rect(RectF { x: rect.x, y: hy + LIST_HEADER_H - 1.0, w: rect.w, h: 1.0 }, t.border);
 
-        // Rich information columns matching reference screenshot:
-        // Name (flex) | Type ([DIR]/EXT) | Age pill (43 d) | Date (2026-11-19) | Time (13:05) | Size (345.0 MB)
-        let right_pad = 16.0;
-        let size_w = 82.0;
-        let time_w = 48.0;
-        let date_w = 84.0;
-        let age_w = 56.0;
-        let type_w = 54.0;
+        // Adaptive column visibility so narrow Split-View panes NEVER overlap!
+        let show_size = rect.w >= 260.0;
+        let show_date = rect.w >= 390.0;
+        let show_age = rect.w >= 470.0;
+        let show_time = rect.w >= 540.0;
+        let show_type = rect.w >= 620.0;
+
+        let mut cursor_x = rect.x + rect.w - 16.0;
         let col_gap = 10.0;
 
-        let size_x = rect.x + rect.w - right_pad - size_w;
-        let time_x = size_x - col_gap - time_w;
-        let date_x = time_x - col_gap - date_w;
-        let age_x = date_x - col_gap - age_w;
-        let type_x = age_x - col_gap - type_w;
+        let size_col = if show_size {
+            let w = 80.0;
+            cursor_x -= w;
+            let x = cursor_x;
+            cursor_x -= col_gap;
+            Some((x, w))
+        } else {
+            None
+        };
+        let time_col = if show_time {
+            let w = 46.0;
+            cursor_x -= w;
+            let x = cursor_x;
+            cursor_x -= col_gap;
+            Some((x, w))
+        } else {
+            None
+        };
+        let date_col = if show_date {
+            let w = 82.0;
+            cursor_x -= w;
+            let x = cursor_x;
+            cursor_x -= col_gap;
+            Some((x, w))
+        } else {
+            None
+        };
+        let age_col = if show_age {
+            let w = 54.0;
+            cursor_x -= w;
+            let x = cursor_x;
+            cursor_x -= col_gap;
+            Some((x, w))
+        } else {
+            None
+        };
+        let type_col = if show_type {
+            let w = 52.0;
+            cursor_x -= w;
+            let x = cursor_x;
+            cursor_x -= col_gap;
+            Some((x, w))
+        } else {
+            None
+        };
+
         let name_x = rect.x + 42.0;
-        let name_w = (type_x - 10.0 - name_x).max(80.0);
+        let name_w = (cursor_x - name_x).max(60.0);
 
         let arrow = if settings.sort_ascending { " ^" } else { " v" };
         let name_hdr = if settings.sort_by == SortField::Name { format!("Name{arrow}") } else { "Name".to_string() };
@@ -645,10 +684,19 @@ impl D2DRenderer {
         let size_hdr = if settings.sort_by == SortField::Size { format!("Size{arrow}") } else { "Size".to_string() };
 
         self.draw_text(&name_hdr, RectF { x: rect.x + 14.0, y: hy, w: name_w, h: LIST_HEADER_H }, &self.font_section, t.dim, Align::Left);
-        self.draw_text("Type", RectF { x: type_x, y: hy, w: type_w, h: LIST_HEADER_H }, &self.font_section, t.dim, Align::Center);
-        self.draw_text("Age", RectF { x: age_x, y: hy, w: age_w, h: LIST_HEADER_H }, &self.font_section, t.dim, Align::Center);
-        self.draw_text(&date_hdr, RectF { x: date_x, y: hy, w: date_w + time_w + col_gap, h: LIST_HEADER_H }, &self.font_section, t.dim, Align::Left);
-        self.draw_text(&size_hdr, RectF { x: size_x, y: hy, w: size_w, h: LIST_HEADER_H }, &self.font_section, t.dim, Align::Right);
+        if let Some((x, w)) = type_col {
+            self.draw_text("Type", RectF { x, y: hy, w, h: LIST_HEADER_H }, &self.font_section, t.dim, Align::Center);
+        }
+        if let Some((x, w)) = age_col {
+            self.draw_text("Age", RectF { x, y: hy, w, h: LIST_HEADER_H }, &self.font_section, t.dim, Align::Center);
+        }
+        if let Some((x, w)) = date_col {
+            let hdr_w = w + time_col.map(|(_, tw)| tw + col_gap).unwrap_or(0.0);
+            self.draw_text(&date_hdr, RectF { x, y: hy, w: hdr_w, h: LIST_HEADER_H }, &self.font_section, t.dim, Align::Left);
+        }
+        if let Some((x, w)) = size_col {
+            self.draw_text(&size_hdr, RectF { x, y: hy, w, h: LIST_HEADER_H }, &self.font_section, t.dim, Align::Right);
+        }
 
         let list_top = hy + LIST_HEADER_H;
         let visible_h = (rect.h - LIST_HEADER_H - 2.0).max(0.0);
@@ -671,7 +719,6 @@ impl D2DRenderer {
                 self.fill_rect(row_rect, t.zebra_bg);
             }
 
-            // Crisp vector icon (Adwaita folder or color-coded document)
             let ix = rect.x + 14.0;
             if entry.is_dir {
                 self.draw_folder_icon(ix, ry + 7.5, 18.0, 15.0, t);
@@ -679,33 +726,29 @@ impl D2DRenderer {
                 self.draw_file_icon(ix + 1.0, ry + 6.0, 14.0, 18.0, file_accent_color(entry.badge()));
             }
 
-            // Name
             self.draw_text(&entry.name, RectF { x: name_x, y: ry, w: name_w, h: ROW_H }, &self.font_ui, t.text, Align::Left);
 
-            // Type ([DIR] or EXT)
-            self.draw_text(&entry.formatted_type(), RectF { x: type_x, y: ry, w: type_w, h: ROW_H }, &self.font_small, t.dim, Align::Center);
-
-            // Color-coded Age badge (43 d)
-            let (age_lbl, bucket) = entry.formatted_age(now_unix);
-            let b_idx = (bucket as usize).min(4);
-            let pill = RectF { x: age_x + 2.0, y: ry + 4.0, w: age_w - 4.0, h: ROW_H - 8.0 };
-            self.fill_round(pill, 4.0, t.age_bg[b_idx]);
-            self.draw_text(&age_lbl, pill, &self.font_small, t.age_fg[b_idx], Align::Center);
-
-            // Date & Time
+            if let Some((x, w)) = type_col {
+                self.draw_text(&entry.formatted_type(), RectF { x, y: ry, w, h: ROW_H }, &self.font_small, t.dim, Align::Center);
+            }
+            if let Some((x, w)) = age_col {
+                let (age_lbl, bucket) = entry.formatted_age(now_unix);
+                let b_idx = (bucket as usize).min(4);
+                let pill = RectF { x: x + 2.0, y: ry + 4.0, w: w - 4.0, h: ROW_H - 8.0 };
+                self.fill_round(pill, 4.0, t.age_bg[b_idx]);
+                self.draw_text(&age_lbl, pill, &self.font_small, t.age_fg[b_idx], Align::Center);
+            }
             let (date_str, time_str) = entry.formatted_date_time();
-            self.draw_text(&date_str, RectF { x: date_x, y: ry, w: date_w, h: ROW_H }, &self.font_small, t.text, Align::Left);
-            self.draw_text(&time_str, RectF { x: time_x, y: ry, w: time_w, h: ROW_H }, &self.font_small, t.dim, Align::Left);
-
-            // Size (includes background-computed folder sizes!)
-            let dir_sz = if entry.is_dir { dir_sizes.get(&entry.path).copied() } else { None };
-            self.draw_text(
-                &entry.formatted_size(dir_sz),
-                RectF { x: size_x, y: ry, w: size_w, h: ROW_H },
-                &self.font_small,
-                t.text,
-                Align::Right,
-            );
+            if let Some((x, w)) = date_col {
+                self.draw_text(&date_str, RectF { x, y: ry, w, h: ROW_H }, &self.font_small, t.text, Align::Left);
+            }
+            if let Some((x, w)) = time_col {
+                self.draw_text(&time_str, RectF { x, y: ry, w, h: ROW_H }, &self.font_small, t.dim, Align::Left);
+            }
+            if let Some((x, w)) = size_col {
+                let dir_sz = if entry.is_dir { dir_sizes.get(&entry.path).copied() } else { None };
+                self.draw_text(&entry.formatted_size(dir_sz), RectF { x, y: ry, w, h: ROW_H }, &self.font_small, t.text, Align::Right);
+            }
         }
     }
 
@@ -764,8 +807,6 @@ impl D2DRenderer {
 
     fn draw_file_icon(&self, x: f32, y: f32, w: f32, h: f32, color: D2D1_COLOR_F) {
         let r = (w * 0.15).max(1.8);
-        self.fill_round(RectF { x, y, w, h }, r, rgba(color.r as u8, color.g as u8, color.b as u8, 0.0));
-        // Clean page outline + 2 content lines
         self.fill_round(RectF { x, y, w, h }, r, D2D1_COLOR_F { r: color.r, g: color.g, b: color.b, a: 0.18 });
         self.stroke_round(RectF { x, y, w, h }, r, color);
         let lx = x + w * 0.22;
@@ -776,9 +817,8 @@ impl D2DRenderer {
 
     fn draw_info_panel(
         &self,
-        app: &AppState,
+        app: &mut AppState,
         rect: RectF,
-        sha_btn: Option<RectF>,
         t: &Theme,
         dir_sizes: &HashMap<PathBuf, u64>,
     ) {
@@ -786,13 +826,13 @@ impl D2DRenderer {
         self.fill_rect(RectF { x: rect.x, y: rect.y, w: 1.0, h: rect.h }, t.border);
 
         let x = rect.x + 16.0;
-        let w = rect.w - 32.0;
+        let w = (rect.w - 32.0).max(40.0);
         let mut y = rect.y + 16.0;
 
         self.draw_text("PROPERTIES", RectF { x, y, w, h: 20.0 }, &self.font_section, t.dim, Align::Left);
         y += 28.0;
 
-        if let Some(entry) = app.tab().active().selected_entry() {
+        if let Some(entry) = app.tab().active().selected_entry().cloned() {
             if entry.is_dir {
                 self.draw_folder_icon(x, y, 44.0, 36.0, t);
             } else {
@@ -816,15 +856,17 @@ impl D2DRenderer {
                     self.draw_text(line, RectF { x, y, w, h: 16.0 }, &self.font_mono, t.text, Align::Left);
                     y += 16.0;
                 }
+                y += 10.0;
             }
 
-            if let Some(btn) = sha_btn {
-                let hov = btn.contains(app.mouse_x, app.mouse_y);
-                self.fill_round(btn, 16.0, if hov { t.hover_strong } else { t.pill_bg });
-                self.draw_text("Calculate SHA-256", btn, &self.font_semi, t.text, Align::Center);
-                if !app.sha_display.is_empty() {
-                    self.draw_text(&app.sha_display, RectF { x, y: btn.y + 40.0, w, h: 22.0 }, &self.font_mono, t.accent, Align::Left);
-                }
+            // Dynamic non-overlapping button position!
+            let btn = RectF { x, y, w, h: 32.0 };
+            app.sha_btn_rect = Some(btn);
+            let hov = btn.contains(app.mouse_x, app.mouse_y);
+            self.fill_round(btn, 16.0, if hov { t.hover_strong } else { t.pill_bg });
+            self.draw_text("Calculate SHA-256", btn, &self.font_semi, t.text, Align::Center);
+            if !app.sha_display.is_empty() {
+                self.draw_text(&app.sha_display, RectF { x, y: btn.y + 38.0, w, h: 22.0 }, &self.font_mono, t.accent, Align::Left);
             }
         } else {
             self.draw_text("Select an item to inspect", RectF { x, y, w, h: 22.0 }, &self.font_small, t.dim, Align::Left);
@@ -930,7 +972,6 @@ impl D2DRenderer {
         );
     }
 
-    /// 100% vector Direct2D icons — zero font dependency, zero tofu boxes ever.
     fn draw_vec_icon(&self, icon: VecIcon, cx: f32, cy: f32, color: D2D1_COLOR_F) {
         let s = 1.5;
         match icon {

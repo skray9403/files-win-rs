@@ -7,7 +7,8 @@ mod renderer;
 mod settings;
 
 use app::{
-    term_grid_dims, AppState, FocusArea, LIST_HEADER_H, ROW_H, WM_APP_DIR_SIZES, WM_APP_SHA_DONE,
+    run_modal_confirm_delete, run_modal_context_menu, term_grid_dims, AppState, FocusArea,
+    LIST_HEADER_H, ROW_H, WM_APP_DIR_SIZES, WM_APP_SHA_DONE,
 };
 use conpty::{WM_APP_TERM_DIRTY, WM_APP_TERM_EXITED};
 use renderer::D2DRenderer;
@@ -15,8 +16,8 @@ use settings::{SortField, ViewMode};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::HiDpi::{
@@ -28,12 +29,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, LoadCursorW,
-    PostQuitMessage, RegisterClassExW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, IDC_ARROW, MSG, SW_SHOW, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
-    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, KillTimer,
+    LoadCursorW, PostQuitMessage, RegisterClassExW, SetTimer, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, MSG, SW_SHOW, WM_CHAR, WM_DESTROY,
+    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
+
+const SCROLL_TIMER_ID: usize = 1;
 
 struct WindowCtx {
     app: AppState,
@@ -132,9 +135,11 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xffff) as f32;
             CTX.with(|c| {
-                if let Some(ctx) = c.borrow_mut().as_mut() {
-                    ctx.app.dpi = new_dpi.max(96.0);
-                    ctx.renderer.set_dpi(ctx.app.dpi);
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(ctx) = guard.as_mut() {
+                        ctx.app.dpi = new_dpi.max(96.0);
+                        ctx.renderer.set_dpi(ctx.app.dpi);
+                    }
                 }
             });
             unsafe {
@@ -146,16 +151,18 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             let w = (lparam.0 & 0xffff) as u32;
             let h = ((lparam.0 >> 16) & 0xffff) as u32;
             CTX.with(|c| {
-                if let Some(ctx) = c.borrow_mut().as_mut() {
-                    let scale = 96.0 / ctx.app.dpi.max(96.0);
-                    ctx.app.width = (w.max(1) as f32) * scale;
-                    ctx.app.height = (h.max(1) as f32) * scale;
-                    ctx.renderer.resize(w, h);
-                    if ctx.app.term_open {
-                        let layout = ctx.app.compute_layout();
-                        if let (Some(tr), Some(term)) = (layout.term_rect, ctx.app.terminal.as_ref()) {
-                            let (cols, rows) = term_grid_dims(tr);
-                            term.resize(cols, rows);
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(ctx) = guard.as_mut() {
+                        let scale = 96.0 / ctx.app.dpi.max(96.0);
+                        ctx.app.width = (w.max(1) as f32) * scale;
+                        ctx.app.height = (h.max(1) as f32) * scale;
+                        ctx.renderer.resize(w, h);
+                        if ctx.app.term_open {
+                            let layout = ctx.app.compute_layout();
+                            if let (Some(tr), Some(term)) = (layout.term_rect, ctx.app.terminal.as_ref()) {
+                                let (cols, rows) = term_grid_dims(tr);
+                                term.resize(cols, rows);
+                            }
                         }
                     }
                 }
@@ -167,8 +174,10 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         }
         WM_PAINT => {
             CTX.with(|c| {
-                if let Some(ctx) = c.borrow_mut().as_mut() {
-                    ctx.renderer.render(&mut ctx.app);
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(ctx) = guard.as_mut() {
+                        ctx.renderer.render(&mut ctx.app);
+                    }
                 }
             });
             unsafe {
@@ -176,10 +185,44 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             LRESULT(0)
         }
+        WM_TIMER => {
+            if wparam.0 == SCROLL_TIMER_ID {
+                let mut still_animating = false;
+                CTX.with(|c| {
+                    if let Ok(mut guard) = c.try_borrow_mut() {
+                        if let Some(ctx) = guard.as_mut() {
+                            let now = unsafe { GetTickCount64() };
+                            let dt_ms = if ctx.app.last_anim_tick_ms == 0 {
+                                8
+                            } else {
+                                now.saturating_sub(ctx.app.last_anim_tick_ms).clamp(1, 50)
+                            };
+                            ctx.app.last_anim_tick_ms = now;
+                            let dt = dt_ms as f32 / 1000.0;
+                            let tab = ctx.app.tab_mut();
+                            let a = tab.left.step_scroll(dt);
+                            let b = tab.right.as_mut().map(|r| r.step_scroll(dt)).unwrap_or(false);
+                            still_animating = a || b;
+                        }
+                    }
+                });
+                if !still_animating {
+                    unsafe {
+                        let _ = KillTimer(hwnd, SCROLL_TIMER_ID);
+                    }
+                }
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_TERM_DIRTY | WM_APP_SHA_DONE | WM_APP_DIR_SIZES => {
             CTX.with(|c| {
-                if let Some(ctx) = c.borrow_mut().as_mut() {
-                    ctx.app.poll_background_results();
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(ctx) = guard.as_mut() {
+                        ctx.app.poll_background_results();
+                    }
                 }
             });
             unsafe {
@@ -189,10 +232,12 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         }
         WM_APP_TERM_EXITED => {
             CTX.with(|c| {
-                if let Some(ctx) = c.borrow_mut().as_mut() {
-                    ctx.app.terminal = None;
-                    ctx.app.term_open = false;
-                    ctx.app.focus = FocusArea::Pane;
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(ctx) = guard.as_mut() {
+                        ctx.app.terminal = None;
+                        ctx.app.term_open = false;
+                        ctx.app.focus = FocusArea::Pane;
+                    }
                 }
             });
             unsafe {
@@ -204,9 +249,11 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             let px = loword(lparam.0) as f32;
             let py = hiword(lparam.0) as f32;
             CTX.with(|c| {
-                if let Some(ctx) = c.borrow_mut().as_mut() {
-                    let scale = 96.0 / ctx.app.dpi.max(96.0);
-                    handle_left_click(&mut ctx.app, px * scale, py * scale);
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(ctx) = guard.as_mut() {
+                        let scale = 96.0 / ctx.app.dpi.max(96.0);
+                        handle_left_click(&mut ctx.app, px * scale, py * scale);
+                    }
                 }
             });
             unsafe {
@@ -218,20 +265,22 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             let px = loword(lparam.0) as f32;
             let py = hiword(lparam.0) as f32;
             CTX.with(|c| {
-                if let Some(ctx) = c.borrow_mut().as_mut() {
-                    let scale = 96.0 / ctx.app.dpi.max(96.0);
-                    let x = px * scale;
-                    let y = py * scale;
-                    ctx.app.mouse_x = x;
-                    ctx.app.mouse_y = y;
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(ctx) = guard.as_mut() {
+                        let scale = 96.0 / ctx.app.dpi.max(96.0);
+                        let x = px * scale;
+                        let y = py * scale;
+                        ctx.app.mouse_x = x;
+                        ctx.app.mouse_y = y;
 
-                    if ctx.app.dragging_sidebar {
-                        ctx.app.settings.sidebar_width = x.clamp(150.0, 380.0);
-                    } else if let Some(is_right) = ctx.app.dragging_scrollbar {
-                        scroll_pane_to_y(&mut ctx.app, is_right, y);
-                    }
-                    unsafe {
-                        let _ = InvalidateRect(hwnd, None, false);
+                        if ctx.app.dragging_sidebar {
+                            ctx.app.settings.sidebar_width = x.clamp(150.0, 380.0);
+                        } else if let Some(is_right) = ctx.app.dragging_scrollbar {
+                            scroll_pane_to_y(&mut ctx.app, is_right, y);
+                        }
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                 }
             });
@@ -239,18 +288,20 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         }
         WM_LBUTTONUP => {
             CTX.with(|c| {
-                if let Some(ctx) = c.borrow_mut().as_mut() {
-                    if ctx.app.dragging_sidebar {
-                        ctx.app.dragging_sidebar = false;
-                        ctx.app.settings.save();
-                        unsafe {
-                            let _ = ReleaseCapture();
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(ctx) = guard.as_mut() {
+                        if ctx.app.dragging_sidebar {
+                            ctx.app.dragging_sidebar = false;
+                            ctx.app.settings.save();
+                            unsafe {
+                                let _ = ReleaseCapture();
+                            }
                         }
-                    }
-                    if ctx.app.dragging_scrollbar.is_some() {
-                        ctx.app.dragging_scrollbar = None;
-                        unsafe {
-                            let _ = ReleaseCapture();
+                        if ctx.app.dragging_scrollbar.is_some() {
+                            ctx.app.dragging_scrollbar = None;
+                            unsafe {
+                                let _ = ReleaseCapture();
+                            }
                         }
                     }
                 }
@@ -258,41 +309,110 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            // Select item, DROP RefCell borrow, run modal popup menu safely, then re-borrow!
             let px = loword(lparam.0) as i32;
             let py = hiword(lparam.0) as i32;
-            CTX.with(|c| {
-                if let Some(ctx) = c.borrow_mut().as_mut() {
-                    let scale = 96.0 / ctx.app.dpi.max(96.0);
-                    select_at_point(&mut ctx.app, px as f32 * scale, py as f32 * scale);
-                    ctx.app.show_context_menu(px, py);
-                }
+            let selected_entry = CTX.with(|c| {
+                let mut guard = c.try_borrow_mut().ok()?;
+                let ctx = guard.as_mut()?;
+                let scale = 96.0 / ctx.app.dpi.max(96.0);
+                select_at_point(&mut ctx.app, px as f32 * scale, py as f32 * scale);
+                ctx.app.tab().active().selected_entry().cloned()
             });
             unsafe {
                 let _ = InvalidateRect(hwnd, None, false);
             }
+            if let Some(entry) = selected_entry {
+                let cmd = run_modal_context_menu(hwnd, px, py);
+                if cmd > 0 {
+                    let pending_delete = CTX.with(|c| {
+                        let mut guard = c.try_borrow_mut().ok()?;
+                        let ctx = guard.as_mut()?;
+                        ctx.app.apply_context_menu_cmd(cmd, entry)
+                    });
+                    if let Some(del_path) = pending_delete {
+                        if run_modal_confirm_delete(hwnd, &del_path) {
+                            CTX.with(|c| {
+                                if let Ok(mut guard) = c.try_borrow_mut() {
+                                    if let Some(ctx) = guard.as_mut() {
+                                        ctx.app.execute_permanent_delete(del_path);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let delta = hiword(wparam.0 as isize) as f32;
+            // Scroll whichever pane the mouse cursor is hovering over (not just the selected pane!)
+            let raw_delta = hiword(wparam.0 as isize) as f32;
+            let mut pt = POINT {
+                x: loword(lparam.0) as i32,
+                y: hiword(lparam.0) as i32,
+            };
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            let mut start_timer = false;
             CTX.with(|c| {
-                if let Some(ctx) = c.borrow_mut().as_mut() {
-                    if key_down(VK_CONTROL.0) {
-                        ctx.app.adjust_zoom(Some(if delta > 0.0 { 12.0 } else { -12.0 }));
-                    } else {
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(ctx) = guard.as_mut() {
+                        if key_down(VK_CONTROL.0) {
+                            ctx.app.adjust_zoom(Some(if raw_delta > 0.0 { 12.0 } else { -12.0 }));
+                            return;
+                        }
+                        let scale = 96.0 / ctx.app.dpi.max(96.0);
+                        let mx = pt.x as f32 * scale;
+                        let my = pt.y as f32 * scale;
                         let layout = ctx.app.compute_layout();
-                        let is_right = ctx.app.tab().active_is_right;
-                        let rect = if is_right {
-                            layout.right_pane_rect.unwrap_or(layout.left_pane_rect)
+
+                        // Determine hovered pane (right pane if cursor is inside it, else left pane)
+                        let (scroll_right, rect) = if let Some(rr) = layout.right_pane_rect {
+                            if rr.contains(mx, my) {
+                                (true, rr)
+                            } else {
+                                (false, layout.left_pane_rect)
+                            }
                         } else {
-                            layout.left_pane_rect
+                            (false, layout.left_pane_rect)
                         };
+
                         let settings = ctx.app.settings.clone();
-                        let pane = ctx.app.tab_mut().active_mut();
+                        let anim_on = ctx.app.animations_enabled;
+                        // PdfCraft / WordCraft Windows wheel tuning:
+                        // - Standard notched wheel (|delta| >= 120): 100 DIPs/notch + smooth 55ms exp ease-out
+                        // - Precision Touchpad (|delta| < 120): 1:1 direct scroll with zero lag
+                        let is_touchpad = raw_delta.abs() < 120.0;
+                        let step = -(raw_delta / 120.0) * 100.0;
+
+                        let tab = ctx.app.tab_mut();
+                        let pane = if scroll_right {
+                            tab.right.as_mut().unwrap_or(&mut tab.left)
+                        } else {
+                            &mut tab.left
+                        };
                         let max_s = pane.max_scroll(rect, &settings);
-                        pane.scroll_y = (pane.scroll_y - delta * 0.75).clamp(0.0, max_s);
+                        pane.scroll_target_y = (pane.scroll_target_y + step).clamp(0.0, max_s);
+
+                        if is_touchpad || !anim_on {
+                            pane.scroll_y = pane.scroll_target_y;
+                        } else {
+                            ctx.app.last_anim_tick_ms = unsafe { GetTickCount64() };
+                            start_timer = true;
+                        }
                     }
                 }
             });
+            if start_timer {
+                unsafe {
+                    let _ = SetTimer(hwnd, SCROLL_TIMER_ID, 8, None);
+                }
+            }
             unsafe {
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -300,11 +420,22 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
-            CTX.with(|c| {
-                if let Some(ctx) = c.borrow_mut().as_mut() {
-                    handle_keydown(&mut ctx.app, vk);
-                }
+            let pending_delete = CTX.with(|c| {
+                let mut guard = c.try_borrow_mut().ok()?;
+                let ctx = guard.as_mut()?;
+                handle_keydown(&mut ctx.app, vk)
             });
+            if let Some(del_path) = pending_delete {
+                if run_modal_confirm_delete(hwnd, &del_path) {
+                    CTX.with(|c| {
+                        if let Ok(mut guard) = c.try_borrow_mut() {
+                            if let Some(ctx) = guard.as_mut() {
+                                ctx.app.execute_permanent_delete(del_path);
+                            }
+                        }
+                    });
+                }
+            }
             unsafe {
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -313,9 +444,11 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         WM_CHAR => {
             let ch = char::from_u32(wparam.0 as u32);
             CTX.with(|c| {
-                if let Some(ctx) = c.borrow_mut().as_mut() {
-                    if let Some(ch) = ch {
-                        handle_char(&mut ctx.app, ch);
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(ctx) = guard.as_mut() {
+                        if let Some(ch) = ch {
+                            handle_char(&mut ctx.app, ch);
+                        }
                     }
                 }
             });
@@ -325,8 +458,13 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             LRESULT(0)
         }
         WM_DESTROY => {
+            unsafe {
+                let _ = KillTimer(hwnd, SCROLL_TIMER_ID);
+            }
             CTX.with(|c| {
-                *c.borrow_mut() = None;
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    *guard = None;
+                }
             });
             unsafe {
                 PostQuitMessage(0);
@@ -356,6 +494,7 @@ fn scroll_pane_to_y(app: &mut AppState, is_right: bool, y: f32) {
     let ratio = ((y - track_top) / track_h).clamp(0.0, 1.0);
     let max_s = pane.max_scroll(rect, &settings);
     pane.scroll_y = ratio * max_s;
+    pane.scroll_target_y = pane.scroll_y;
 }
 
 fn handle_left_click(app: &mut AppState, x: f32, y: f32) {
@@ -464,7 +603,7 @@ fn handle_left_click(app: &mut AppState, x: f32, y: f32) {
         }
     }
 
-    if let Some(sbr) = layout.sha_btn_rect {
+    if let Some(sbr) = app.sha_btn_rect {
         if sbr.contains(x, y) {
             app.trigger_sha256();
             return;
@@ -501,8 +640,8 @@ fn handle_left_click(app: &mut AppState, x: f32, y: f32) {
             return;
         }
         if y >= rect.y && y <= rect.y + LIST_HEADER_H + 2.0 {
-            let size_x = rect.x + rect.w - 16.0 - 82.0;
-            let date_x = size_x - 10.0 - 48.0 - 10.0 - 84.0;
+            let size_x = rect.x + rect.w - 16.0 - 80.0;
+            let date_x = size_x - 10.0 - 46.0 - 10.0 - 82.0;
             if x >= size_x {
                 app.cycle_sort(SortField::Size);
             } else if x >= date_x {
@@ -581,33 +720,33 @@ fn select_at_point(app: &mut AppState, x: f32, y: f32) -> Option<(bool, usize)> 
     hit.map(|i| (is_right, i))
 }
 
-fn handle_keydown(app: &mut AppState, vk: u16) {
+fn handle_keydown(app: &mut AppState, vk: u16) -> Option<PathBuf> {
     let ctrl = key_down(VK_CONTROL.0);
     let shift = key_down(VK_SHIFT.0);
     let alt = key_down(VK_MENU.0);
 
     if vk == VK_F3.0 {
         app.toggle_split();
-        return;
+        return None;
     }
     if vk == VK_F4.0 {
         app.toggle_terminal();
-        return;
+        return None;
     }
     if vk == VK_F9.0 || (ctrl && shift && vk == b'P' as u16) {
         app.info_open = !app.info_open;
         app.refresh_info_snippet();
-        return;
+        return None;
     }
     if ctrl && shift && vk == b'T' as u16 {
         app.toggle_theme();
-        return;
+        return None;
     }
 
     if app.focus == FocusArea::Terminal {
         if vk == VK_ESCAPE.0 {
             app.focus = FocusArea::Pane;
-            return;
+            return None;
         }
         if let Some(term) = app.terminal.as_ref() {
             match vk {
@@ -621,7 +760,7 @@ fn handle_keydown(app: &mut AppState, vk: u16) {
                 _ => {}
             }
         }
-        return;
+        return None;
     }
 
     if app.focus == FocusArea::PathBar {
@@ -642,7 +781,7 @@ fn handle_keydown(app: &mut AppState, vk: u16) {
         } else if vk == VK_BACK.0 {
             app.path_input.pop();
         }
-        return;
+        return None;
     }
 
     if app.focus == FocusArea::FilterBar {
@@ -652,7 +791,7 @@ fn handle_keydown(app: &mut AppState, vk: u16) {
             app.filter_query.pop();
             app.apply_filter_to_active_tab();
         }
-        return;
+        return None;
     }
 
     if ctrl && shift && vk == b'I' as u16 {
@@ -672,7 +811,7 @@ fn handle_keydown(app: &mut AppState, vk: u16) {
         app.duplicate_selected();
     } else if shift && vk == VK_DELETE.0 {
         if let Some(e) = app.tab().active().selected_entry().cloned() {
-            app.confirm_permanent_delete(e.path);
+            return Some(e.path);
         }
     } else if ctrl && vk == VK_OEM_PLUS.0 {
         app.adjust_zoom(Some(12.0));
@@ -724,6 +863,7 @@ fn handle_keydown(app: &mut AppState, vk: u16) {
             app.refresh_info_snippet();
         }
     }
+    None
 }
 
 fn handle_char(app: &mut AppState, ch: char) {

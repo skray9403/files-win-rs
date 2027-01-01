@@ -11,8 +11,10 @@ use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, MessageBoxW, PostMessageW, TrackPopupMenu, IDYES,
-    MB_ICONWARNING, MB_YESNO, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, MessageBoxW, PostMessageW, SystemParametersInfoW,
+    TrackPopupMenu, IDYES, MB_ICONWARNING, MB_YESNO, MF_SEPARATOR, MF_STRING,
+    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_APP,
 };
 
 pub const WM_APP_SHA_DONE: u32 = WM_APP + 3;
@@ -56,6 +58,7 @@ pub struct PaneState {
     pub filtered: Vec<usize>,
     pub selected: Option<usize>,
     pub scroll_y: f32,
+    pub scroll_target_y: f32,
     pub back: Vec<PathBuf>,
     pub forward: Vec<PathBuf>,
     pub auto_list: bool,
@@ -70,6 +73,7 @@ impl PaneState {
             filtered: Vec::new(),
             selected: None,
             scroll_y: 0.0,
+            scroll_target_y: 0.0,
             back: Vec::new(),
             forward: Vec::new(),
             auto_list: false,
@@ -99,6 +103,7 @@ impl PaneState {
         }
         self.apply_filter(filter_query);
         self.scroll_y = 0.0;
+        self.scroll_target_y = 0.0;
         self.selected = None;
     }
 
@@ -182,6 +187,19 @@ impl PaneState {
             ViewMode::Grid => (rect.h - 8.0).max(1.0),
         };
         (self.total_content_height(rect, settings) - viewport).max(0.0)
+    }
+
+    /// Exponential ease-out (PdfCraft/WordCraft style): critically damped, zero overshoot.
+    /// `tau = 0.055s` (55ms) gives instant launch + silky settle in ~220ms.
+    pub fn step_scroll(&mut self, dt_secs: f32) -> bool {
+        let diff = self.scroll_target_y - self.scroll_y;
+        if diff.abs() < 0.35 {
+            self.scroll_y = self.scroll_target_y;
+            return false;
+        }
+        let alpha = 1.0 - (-dt_secs / 0.055).exp();
+        self.scroll_y += diff * alpha;
+        true
     }
 }
 
@@ -271,7 +289,6 @@ pub struct Layout {
     pub btn_theme: RectF,
     pub btn_view: RectF,
     pub btn_new_tab: RectF,
-    pub sha_btn_rect: Option<RectF>,
 }
 
 pub struct AppState {
@@ -296,6 +313,7 @@ pub struct AppState {
     pub places: Vec<(String, PathBuf)>,
     pub drives: Vec<PathBuf>,
     pub sidebar_items: Vec<SidebarItem>,
+    pub sha_btn_rect: Option<RectF>,
     pub dragging_sidebar: bool,
     pub dragging_scrollbar: Option<bool>,
     pub toast: Option<String>,
@@ -306,6 +324,8 @@ pub struct AppState {
     pub size_scan_gen: Arc<AtomicU64>,
     pub last_click_time: u64,
     pub last_click_idx: Option<(bool, usize)>,
+    pub animations_enabled: bool,
+    pub last_anim_tick_ms: u64,
 }
 
 impl AppState {
@@ -313,6 +333,7 @@ impl AppState {
         let settings = AppSettings::load();
         let tab = TabState::new(initial_dir.clone(), &settings);
         let path_input = initial_dir.to_string_lossy().into_owned();
+        let animations_enabled = query_windows_animations_enabled();
         let mut s = Self {
             hwnd,
             dpi,
@@ -335,6 +356,7 @@ impl AppState {
             places: fs_win::default_places(),
             drives: fs_win::enumerate_drives(),
             sidebar_items: Vec::new(),
+            sha_btn_rect: None,
             dragging_sidebar: false,
             dragging_scrollbar: None,
             toast: None,
@@ -345,6 +367,8 @@ impl AppState {
             size_scan_gen: Arc::new(AtomicU64::new(0)),
             last_click_time: 0,
             last_click_idx: None,
+            animations_enabled,
+            last_anim_tick_ms: 0,
         };
         s.apply_window_titlebar_theme();
         s.spawn_dir_size_scan();
@@ -376,7 +400,7 @@ impl AppState {
             .entries
             .iter()
             .filter(|e| e.is_dir && !e.is_symlink)
-            .take(80) // scan first 80 folders in background so it stays instant
+            .take(80)
             .map(|e| e.path.clone())
             .collect();
         if dirs.is_empty() {
@@ -400,7 +424,6 @@ impl AppState {
                 if let Ok(mut m) = map_arc.lock() {
                     m.insert(d, sz);
                 }
-                // Repaint every 4 folders (and on first/last) for smooth live updates
                 if i < 6 || i % 4 == 0 {
                     unsafe {
                         let _ = PostMessageW(
@@ -462,13 +485,12 @@ impl AppState {
         let content_top = HEADER_H + tabbar_h;
         let content_h = (bottom_y - content_top).max(60.0);
 
-        let (panes_w, info_rect, sha_btn_rect) = if self.info_open {
+        let (panes_w, info_rect) = if self.info_open {
             let iw = INFO_W.min(cw * 0.4);
             let ir = RectF { x: cx + cw - iw, y: content_top, w: iw, h: content_h };
-            let sbr = RectF { x: ir.x + 14.0, y: ir.y + 274.0, w: ir.w - 28.0, h: 32.0 };
-            (cw - iw, Some(ir), Some(sbr))
+            (cw - iw, Some(ir))
         } else {
-            (cw, None, None)
+            (cw, None)
         };
 
         let (left_pane_rect, right_pane_rect) = if self.tab().right.is_some() {
@@ -524,7 +546,6 @@ impl AppState {
             btn_theme,
             btn_view,
             btn_new_tab,
-            sha_btn_rect,
         }
     }
 
@@ -749,45 +770,8 @@ impl AppState {
         }
     }
 
-    pub fn show_context_menu(&mut self, x_phys: i32, y_phys: i32) {
-        let Some(entry) = self.tab().active().selected_entry().cloned() else {
-            return;
-        };
-        let mut pt = POINT { x: x_phys, y: y_phys };
-        let cmd = unsafe {
-            let _ = ClientToScreen(self.hwnd, &mut pt);
-            let Ok(hmenu) = CreatePopupMenu() else {
-                return;
-            };
-            let add = |id: usize, label: &str| {
-                let w: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
-                let _ = AppendMenuW(hmenu, MF_STRING, id, PCWSTR(w.as_ptr()));
-            };
-            add(1, "Open");
-            add(2, "Open in Split View");
-            add(3, "Pin / Unpin in Sidebar");
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            add(4, "Copy to Other Pane");
-            add(5, "Move to Other Pane");
-            add(6, "Duplicate (Ctrl+Shift+D)");
-            add(7, "Create Symlink");
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            add(8, "Move to Recycle Bin");
-            add(9, "Delete Permanently (Shift+Del)…");
-
-            let chosen = TrackPopupMenu(
-                hmenu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(hmenu);
-            chosen.0
-        };
-
+    /// Executes a command chosen from the modal popup menu (menu itself runs outside RefCell borrow!).
+    pub fn apply_context_menu_cmd(&mut self, cmd: i32, entry: FileEntry) -> Option<PathBuf> {
         match cmd {
             1 => self.activate_entry(entry),
             2 => self.open_in_split(entry.path),
@@ -818,8 +802,19 @@ impl AppState {
                 }
                 Err(e) => self.toast = Some(e),
             },
-            9 => self.confirm_permanent_delete(entry.path),
+            9 => return Some(entry.path), // caller displays MessageBoxW outside RefCell borrow
             _ => {}
+        }
+        None
+    }
+
+    pub fn execute_permanent_delete(&mut self, path: PathBuf) {
+        match fs_win::permanent_delete(&path) {
+            Ok(()) => {
+                self.reload_all_tabs();
+                self.toast = Some("Permanently deleted".to_string());
+            }
+            Err(e) => self.toast = Some(format!("Delete failed: {e}")),
         }
     }
 
@@ -873,37 +868,6 @@ impl AppState {
         }
     }
 
-    pub fn confirm_permanent_delete(&mut self, path: PathBuf) {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("item");
-        let msg: Vec<u16> = format!(
-            "Permanently delete “{name}”?\nThis skips the Recycle Bin and cannot be undone."
-        )
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-        let title: Vec<u16> = "Delete Permanently"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let resp = unsafe {
-            MessageBoxW(
-                self.hwnd,
-                PCWSTR(msg.as_ptr()),
-                PCWSTR(title.as_ptr()),
-                MB_YESNO | MB_ICONWARNING,
-            )
-        };
-        if resp == IDYES {
-            match fs_win::permanent_delete(&path) {
-                Ok(()) => {
-                    self.reload_all_tabs();
-                    self.toast = Some("Permanently deleted".to_string());
-                }
-                Err(e) => self.toast = Some(format!("Delete failed: {e}")),
-            }
-        }
-    }
-
     pub fn undo_last(&mut self) {
         match self.undo.undo_last() {
             Ok(Some(msg)) => {
@@ -913,6 +877,85 @@ impl AppState {
             Ok(None) => self.toast = Some("Nothing to undo".to_string()),
             Err(e) => self.toast = Some(format!("Undo failed: {e}")),
         }
+    }
+}
+
+/// Runs the native Win32 context menu OUTSIDE any RefCell borrow (prevents modal re-entrancy panic).
+pub fn run_modal_context_menu(hwnd: HWND, x_phys: i32, y_phys: i32) -> i32 {
+    let mut pt = POINT { x: x_phys, y: y_phys };
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut pt);
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return 0;
+        };
+        let add = |id: usize, label: &str| {
+            let w: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = AppendMenuW(hmenu, MF_STRING, id, PCWSTR(w.as_ptr()));
+        };
+        add(1, "Open");
+        add(2, "Open in Split View");
+        add(3, "Pin / Unpin in Sidebar");
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(4, "Copy to Other Pane");
+        add(5, "Move to Other Pane");
+        add(6, "Duplicate (Ctrl+Shift+D)");
+        add(7, "Create Symlink");
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(8, "Move to Recycle Bin");
+        add(9, "Delete Permanently (Shift+Del)…");
+
+        let chosen = TrackPopupMenu(
+            hmenu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
+        chosen.0
+    }
+}
+
+/// Runs permanent delete confirmation MessageBoxW OUTSIDE any RefCell borrow.
+pub fn run_modal_confirm_delete(hwnd: HWND, path: &std::path::Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("item");
+    let msg: Vec<u16> = format!(
+        "Permanently delete “{name}”?\nThis skips the Recycle Bin and cannot be undone."
+    )
+    .encode_utf16()
+    .chain(std::iter::once(0))
+    .collect();
+    let title: Vec<u16> = "Delete Permanently"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let resp = unsafe {
+        MessageBoxW(
+            hwnd,
+            PCWSTR(msg.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONWARNING,
+        )
+    };
+    resp == IDYES
+}
+
+fn query_windows_animations_enabled() -> bool {
+    let mut enabled: BOOL = BOOL(1);
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut _ as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if ok.is_ok() {
+        enabled.as_bool()
+    } else {
+        true
     }
 }
 
