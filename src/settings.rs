@@ -18,6 +18,7 @@ pub enum SortField {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub dark_mode: bool,
     pub view_mode: ViewMode,
     pub show_hidden: bool,
     pub icon_size: f32,
@@ -31,10 +32,11 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            dark_mode: false,
             view_mode: ViewMode::List,
             show_hidden: false,
             icon_size: 56.0,
-            sidebar_width: 210.0,
+            sidebar_width: 215.0,
             sort_by: SortField::Name,
             sort_ascending: true,
             auto_list_threshold: 300,
@@ -62,7 +64,7 @@ impl AppSettings {
             .and_then(|s| serde_json::from_str::<Self>(&s).ok())
             .map(|mut cfg| {
                 cfg.icon_size = cfg.icon_size.clamp(32.0, 128.0);
-                cfg.sidebar_width = cfg.sidebar_width.clamp(140.0, 380.0);
+                cfg.sidebar_width = cfg.sidebar_width.clamp(150.0, 380.0);
                 cfg
             })
             .unwrap_or_default()

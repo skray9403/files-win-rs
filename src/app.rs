@@ -1,11 +1,14 @@
 use crate::conpty::ConPtyTerminal;
 use crate::fs_win::{self, FileEntry, UndoAction, UndoStack};
 use crate::settings::{AppSettings, SortField, ViewMode};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, MessageBoxW, PostMessageW, TrackPopupMenu, IDYES,
@@ -13,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const WM_APP_SHA_DONE: u32 = WM_APP + 3;
+pub const WM_APP_DIR_SIZES: u32 = WM_APP + 4;
 
 pub const HEADER_H: f32 = 46.0;
 pub const TABBAR_H: f32 = 30.0;
@@ -20,7 +24,7 @@ pub const STATUS_H: f32 = 26.0;
 pub const FILTER_H: f32 = 38.0;
 pub const TERM_H: f32 = 228.0;
 pub const INFO_W: f32 = 272.0;
-pub const ROW_H: f32 = 32.0;
+pub const ROW_H: f32 = 30.0;
 pub const SIDEBAR_ROW_H: f32 = 28.0;
 pub const LIST_HEADER_H: f32 = 28.0;
 
@@ -233,7 +237,6 @@ impl TabState {
 #[derive(Debug, Clone)]
 pub struct SidebarItem {
     pub label: String,
-    pub icon: &'static str,
     pub path: PathBuf,
     pub section: u8,
     pub rect: RectF,
@@ -265,6 +268,7 @@ pub struct Layout {
     pub btn_term: RectF,
     pub btn_split: RectF,
     pub btn_info: RectF,
+    pub btn_theme: RectF,
     pub btn_view: RectF,
     pub btn_new_tab: RectF,
     pub sha_btn_rect: Option<RectF>,
@@ -293,11 +297,13 @@ pub struct AppState {
     pub drives: Vec<PathBuf>,
     pub sidebar_items: Vec<SidebarItem>,
     pub dragging_sidebar: bool,
-    pub dragging_scrollbar: Option<bool>, // Some(is_right)
+    pub dragging_scrollbar: Option<bool>,
     pub toast: Option<String>,
     pub sha_result: Arc<Mutex<Option<(PathBuf, String)>>>,
     pub sha_display: String,
     pub info_snippet: String,
+    pub dir_sizes: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    pub size_scan_gen: Arc<AtomicU64>,
     pub last_click_time: u64,
     pub last_click_idx: Option<(bool, usize)>,
 }
@@ -307,11 +313,11 @@ impl AppState {
         let settings = AppSettings::load();
         let tab = TabState::new(initial_dir.clone(), &settings);
         let path_input = initial_dir.to_string_lossy().into_owned();
-        Self {
+        let mut s = Self {
             hwnd,
             dpi,
-            width: 1180.0,
-            height: 740.0,
+            width: 1240.0,
+            height: 780.0,
             mouse_x: -1.0,
             mouse_y: -1.0,
             settings,
@@ -335,9 +341,86 @@ impl AppState {
             sha_result: Arc::new(Mutex::new(None)),
             sha_display: String::new(),
             info_snippet: String::new(),
+            dir_sizes: Arc::new(Mutex::new(HashMap::new())),
+            size_scan_gen: Arc::new(AtomicU64::new(0)),
             last_click_time: 0,
             last_click_idx: None,
+        };
+        s.apply_window_titlebar_theme();
+        s.spawn_dir_size_scan();
+        s
+    }
+
+    pub fn apply_window_titlebar_theme(&self) {
+        let dark = BOOL(if self.settings.dark_mode { 1 } else { 0 });
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const _ as *const core::ffi::c_void,
+                core::mem::size_of::<BOOL>() as u32,
+            );
         }
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.settings.dark_mode = !self.settings.dark_mode;
+        self.settings.save();
+        self.apply_window_titlebar_theme();
+    }
+
+    pub fn spawn_dir_size_scan(&self) {
+        let dirs: Vec<PathBuf> = self
+            .tab()
+            .active()
+            .entries
+            .iter()
+            .filter(|e| e.is_dir && !e.is_symlink)
+            .take(80) // scan first 80 folders in background so it stays instant
+            .map(|e| e.path.clone())
+            .collect();
+        if dirs.is_empty() {
+            return;
+        }
+        let gen = self.size_scan_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_arc = self.size_scan_gen.clone();
+        let map_arc = self.dir_sizes.clone();
+        let hwnd_raw = self.hwnd.0 as usize;
+
+        thread::spawn(move || {
+            for (i, d) in dirs.into_iter().enumerate() {
+                if gen_arc.load(Ordering::Relaxed) != gen {
+                    return;
+                }
+                let already = map_arc.lock().ok().map(|m| m.contains_key(&d)).unwrap_or(false);
+                if already {
+                    continue;
+                }
+                let sz = fs_win::folder_size_fast(&d, 15_000);
+                if let Ok(mut m) = map_arc.lock() {
+                    m.insert(d, sz);
+                }
+                // Repaint every 4 folders (and on first/last) for smooth live updates
+                if i < 6 || i % 4 == 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            WM_APP_DIR_SIZES,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_DIR_SIZES,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
     }
 
     pub fn tab(&self) -> &TabState {
@@ -407,7 +490,8 @@ impl AppState {
 
         let right_edge = cx + cw - 10.0;
         let btn_view = RectF { x: right_edge - bw, y: by, w: bw, h: bh };
-        let btn_info = RectF { x: btn_view.x - 36.0, y: by, w: bw, h: bh };
+        let btn_theme = RectF { x: btn_view.x - 36.0, y: by, w: bw, h: bh };
+        let btn_info = RectF { x: btn_theme.x - 36.0, y: by, w: bw, h: bh };
         let btn_split = RectF { x: btn_info.x - 36.0, y: by, w: bw, h: bh };
         let btn_term = RectF { x: btn_split.x - 36.0, y: by, w: bw, h: bh };
         let btn_filter = RectF { x: btn_term.x - 36.0, y: by, w: bw, h: bh };
@@ -437,6 +521,7 @@ impl AppState {
             btn_term,
             btn_split,
             btn_info,
+            btn_theme,
             btn_view,
             btn_new_tab,
             sha_btn_rect,
@@ -452,6 +537,7 @@ impl AppState {
             }
         }
         self.refresh_info_snippet();
+        self.spawn_dir_size_scan();
     }
 
     pub fn refresh_info_snippet(&mut self) {
@@ -578,6 +664,7 @@ impl AppState {
                 r.reload(&cfg, &fq);
             }
         }
+        self.spawn_dir_size_scan();
     }
 
     pub fn open_new_tab(&mut self, dir: PathBuf) {
@@ -653,6 +740,7 @@ impl AppState {
             let fq = self.filter_query.clone();
             self.tab_mut().active_mut().navigate(dir, &cfg, &fq);
             self.path_input = self.tab().active().dir.to_string_lossy().into_owned();
+            self.spawn_dir_size_scan();
         }
         if let Ok(mut g) = self.sha_result.lock() {
             if let Some((_, hash)) = g.take() {

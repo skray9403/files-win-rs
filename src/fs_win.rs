@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
@@ -34,25 +35,79 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
-    pub fn formatted_size(&self) -> String {
+    pub fn unix_secs(&self) -> Option<u64> {
+        if self.modified_ft == 0 {
+            return None;
+        }
+        const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+        let secs = self.modified_ft / 10_000_000;
+        secs.checked_sub(EPOCH_DIFF_SECS)
+    }
+
+    pub fn formatted_size(&self, computed_dir_size: Option<u64>) -> String {
         if self.is_dir {
-            "—".to_string()
+            match computed_dir_size {
+                Some(sz) => format_bytes(sz),
+                None => "…".to_string(),
+            }
         } else {
             format_bytes(self.size)
         }
     }
 
+    pub fn formatted_type(&self) -> String {
+        if self.is_dir {
+            return "[DIR]".to_string();
+        }
+        self.path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|s| !s.is_empty() && s.len() <= 6)
+            .map(|s| s.to_ascii_uppercase())
+            .unwrap_or_else(|| "FILE".to_string())
+    }
+
+    pub fn formatted_date_time(&self) -> (String, String) {
+        let Some(unix) = self.unix_secs() else {
+            return ("—".to_string(), "".to_string());
+        };
+        format_unix_parts(unix)
+    }
+
     pub fn formatted_modified(&self) -> String {
-        if self.modified_ft == 0 {
-            return "—".to_string();
+        let (d, t) = self.formatted_date_time();
+        if t.is_empty() {
+            d
+        } else {
+            format!("{d} {t}")
         }
-        const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
-        let secs = self.modified_ft / 10_000_000;
-        if secs < EPOCH_DIFF_SECS {
-            return "—".to_string();
+    }
+
+    /// Returns `(age_label, bucket)` where bucket 0 = <24h, 1 = <7d, 2 = <90d, 3 = <1y, 4 = >=1y.
+    pub fn formatted_age(&self, now_unix: u64) -> (String, u8) {
+        let Some(unix) = self.unix_secs() else {
+            return ("—".to_string(), 4);
+        };
+        let diff = now_unix.saturating_sub(unix);
+        if diff < 3600 {
+            let mins = (diff / 60).max(1);
+            (format!("{mins} m"), 0)
+        } else if diff < 86_400 {
+            let hrs = diff / 3600;
+            (format!("{hrs} h"), 0)
+        } else if diff < 86_400 * 7 {
+            let days = diff / 86_400;
+            (format!("{days} d"), 1)
+        } else if diff < 86_400 * 90 {
+            let days = diff / 86_400;
+            (format!("{days} d"), 2)
+        } else if diff < 86_400 * 365 {
+            let days = diff / 86_400;
+            (format!("{days} d"), 3)
+        } else {
+            let yrs = diff / (86_400 * 365);
+            (format!("{yrs} y"), 4)
         }
-        let unix = secs - EPOCH_DIFF_SECS;
-        format_unix_utc(unix)
     }
 
     pub fn attributes_label(&self) -> String {
@@ -98,6 +153,13 @@ impl FileEntry {
     }
 }
 
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     if bytes < 1024 {
@@ -110,13 +172,13 @@ pub fn format_bytes(bytes: u64) -> String {
         idx += 1;
     }
     if val >= 100.0 {
-        format!("{val:.0} {}", UNITS[idx])
+        format!("{val:.1} {}", UNITS[idx])
     } else {
         format!("{val:.1} {}", UNITS[idx])
     }
 }
 
-fn format_unix_utc(secs: u64) -> String {
+fn format_unix_parts(secs: u64) -> (String, String) {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let hour = rem / 3600;
@@ -133,7 +195,7 @@ fn format_unix_utc(secs: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + if m <= 2 { 1 } else { 0 };
 
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+    (format!("{year:04}-{m:02}-{d:02}"), format!("{hour:02}:{min:02}"))
 }
 
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
@@ -223,6 +285,70 @@ pub fn read_directory_fast(
 
     sort_entries(&mut entries, sort_by, ascending);
     Ok(entries)
+}
+
+/// Fast bounded recursive folder size calculation using `FindFirstFileExW`.
+pub fn folder_size_fast(root: &Path, max_entries: usize) -> u64 {
+    let mut total: u64 = 0;
+    let mut visited: usize = 0;
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        if visited >= max_entries {
+            break;
+        }
+        let mut pattern = dir.as_os_str().to_os_string();
+        let s = pattern.to_string_lossy();
+        if !s.ends_with('\\') && !s.ends_with('/') {
+            pattern.push("\\");
+        }
+        pattern.push("*");
+        let wide = to_wide_null(&pattern);
+        let mut fd = WIN32_FIND_DATAW::default();
+        let Ok(handle) = (unsafe {
+            FindFirstFileExW(
+                PCWSTR(wide.as_ptr()),
+                FINDEX_INFO_LEVELS(1),
+                &mut fd as *mut _ as *mut core::ffi::c_void,
+                FINDEX_SEARCH_OPS(0),
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        }) else {
+            continue;
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+
+        loop {
+            visited += 1;
+            if visited >= max_entries {
+                break;
+            }
+            let len = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(fd.cFileName.len());
+            let name = String::from_utf16_lossy(&fd.cFileName[..len]);
+            if name != "." && name != ".." {
+                let attrs = fd.dwFileAttributes;
+                let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+                if is_dir && !is_reparse {
+                    stack.push(dir.join(&name));
+                } else if !is_dir {
+                    total = total.saturating_add(
+                        ((fd.nFileSizeHigh as u64) << 32) | (fd.nFileSizeLow as u64),
+                    );
+                }
+            }
+            if unsafe { FindNextFileW(handle, &mut fd) }.is_err() {
+                break;
+            }
+        }
+        unsafe {
+            let _ = FindClose(handle);
+        }
+    }
+    total
 }
 
 pub fn sort_entries(entries: &mut [FileEntry], sort_by: SortField, ascending: bool) {

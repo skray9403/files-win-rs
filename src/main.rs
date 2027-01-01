@@ -6,15 +6,16 @@ mod fs_win;
 mod renderer;
 mod settings;
 
-use app::{term_grid_dims, AppState, FocusArea, LIST_HEADER_H, ROW_H, WM_APP_SHA_DONE};
+use app::{
+    term_grid_dims, AppState, FocusArea, LIST_HEADER_H, ROW_H, WM_APP_DIR_SIZES, WM_APP_SHA_DONE,
+};
 use conpty::{WM_APP_TERM_DIRTY, WM_APP_TERM_EXITED};
 use renderer::D2DRenderer;
 use settings::{SortField, ViewMode};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use windows::core::w;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
@@ -44,7 +45,6 @@ thread_local! {
 }
 
 fn main() -> windows::core::Result<()> {
-    // Enable Per-Monitor V2 DPI awareness for razor-sharp Direct2D/DirectWrite text
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -84,14 +84,6 @@ fn main() -> windows::core::Result<()> {
             hinstance,
             None,
         )?;
-
-        let dark: BOOL = BOOL(1);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as *const core::ffi::c_void,
-            core::mem::size_of::<BOOL>() as u32,
-        );
 
         let dpi = (GetDpiForWindow(hwnd) as f32).max(96.0);
         let mut rc = windows::Win32::Foundation::RECT::default();
@@ -184,7 +176,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             }
             LRESULT(0)
         }
-        WM_APP_TERM_DIRTY | WM_APP_SHA_DONE => {
+        WM_APP_TERM_DIRTY | WM_APP_SHA_DONE | WM_APP_DIR_SIZES => {
             CTX.with(|c| {
                 if let Some(ctx) = c.borrow_mut().as_mut() {
                     ctx.app.poll_background_results();
@@ -404,7 +396,6 @@ fn handle_left_click(app: &mut AppState, x: f32, y: f32) {
         return;
     }
 
-    // Breadcrumb segment clicks vs editable path bar
     if layout.path_rect.contains(x, y) {
         if app.focus != FocusArea::PathBar {
             for crumb in app.breadcrumbs.clone() {
@@ -436,6 +427,10 @@ fn handle_left_click(app: &mut AppState, x: f32, y: f32) {
     if layout.btn_info.contains(x, y) {
         app.info_open = !app.info_open;
         app.refresh_info_snippet();
+        return;
+    }
+    if layout.btn_theme.contains(x, y) {
+        app.toggle_theme();
         return;
     }
     if layout.btn_view.contains(x, y) {
@@ -490,7 +485,6 @@ fn handle_left_click(app: &mut AppState, x: f32, y: f32) {
         }
     }
 
-    // Check scrollbar click/drag & column header sort clicks
     for (is_right, opt_rect) in [(false, Some(layout.left_pane_rect)), (true, layout.right_pane_rect)] {
         let Some(rect) = opt_rect else {
             continue;
@@ -498,7 +492,6 @@ fn handle_left_click(app: &mut AppState, x: f32, y: f32) {
         if !rect.contains(x, y) {
             continue;
         }
-        // Scrollbar track hit
         if x >= rect.x + rect.w - 14.0 && y > rect.y + LIST_HEADER_H {
             app.dragging_scrollbar = Some(is_right);
             scroll_pane_to_y(app, is_right, y);
@@ -507,17 +500,15 @@ fn handle_left_click(app: &mut AppState, x: f32, y: f32) {
             }
             return;
         }
-        // List column header click -> sort
         if y >= rect.y && y <= rect.y + LIST_HEADER_H + 2.0 {
-            let mod_w = 136.0;
-            let size_w = 92.0;
-            let name_w = (rect.w - mod_w - size_w - 44.0).max(100.0);
-            if x < rect.x + 18.0 + name_w {
-                app.cycle_sort(SortField::Name);
-            } else if x < rect.x + 18.0 + name_w + size_w {
+            let size_x = rect.x + rect.w - 16.0 - 82.0;
+            let date_x = size_x - 10.0 - 48.0 - 10.0 - 84.0;
+            if x >= size_x {
                 app.cycle_sort(SortField::Size);
-            } else {
+            } else if x >= date_x {
                 app.cycle_sort(SortField::Modified);
+            } else {
+                app.cycle_sort(SortField::Name);
             }
             return;
         }
@@ -562,7 +553,7 @@ fn select_at_point(app: &mut AppState, x: f32, y: f32) -> Option<(bool, usize)> 
 
     let hit = match mode {
         ViewMode::List => {
-            let list_top = rect.y + LIST_HEADER_H + 4.0;
+            let list_top = rect.y + LIST_HEADER_H + 1.0;
             if y < list_top {
                 None
             } else {
@@ -606,6 +597,10 @@ fn handle_keydown(app: &mut AppState, vk: u16) {
     if vk == VK_F9.0 || (ctrl && shift && vk == b'P' as u16) {
         app.info_open = !app.info_open;
         app.refresh_info_snippet();
+        return;
+    }
+    if ctrl && shift && vk == b'T' as u16 {
+        app.toggle_theme();
         return;
     }
 
