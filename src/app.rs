@@ -1,7 +1,8 @@
 use crate::conpty::ConPtyTerminal;
 use crate::fs_win::{self, FileEntry, UndoAction, UndoStack};
 use crate::settings::{AppSettings, SortField, ViewMode};
-use std::collections::HashMap;
+use crate::watcher::DirWatcher;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,13 +51,48 @@ impl RectF {
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
     }
+
+    pub fn from_points(x1: f32, y1: f32, x2: f32, y2: f32) -> Self {
+        let min_x = x1.min(x2);
+        let min_y = y1.min(y2);
+        Self {
+            x: min_x,
+            y: min_y,
+            w: (x1.max(x2) - min_x).abs(),
+            h: (y1.max(y2) - min_y).abs(),
+        }
+    }
+
+    pub fn intersects(&self, other: &RectF) -> bool {
+        self.x < other.x + other.w
+            && self.x + self.w > other.x
+            && self.y < other.y + other.h
+            && self.y + self.h > other.y
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DragSelect {
+    pub is_right: bool,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub cur_x: f32,
+    pub cur_y: f32,
+    pub active: bool, // becomes true once dragged > 5 DIPs
+}
+
+impl DragSelect {
+    pub fn rect(&self) -> RectF {
+        RectF::from_points(self.start_x, self.start_y, self.cur_x, self.cur_y)
+    }
 }
 
 pub struct PaneState {
     pub dir: PathBuf,
     pub entries: Vec<FileEntry>,
     pub filtered: Vec<usize>,
-    pub selected: Option<usize>,
+    pub selected: Option<usize>,       // primary / anchor index in `filtered`
+    pub selected_set: HashSet<usize>,  // multi-selection indices in `filtered`
     pub scroll_y: f32,
     pub scroll_target_y: f32,
     pub back: Vec<PathBuf>,
@@ -72,6 +108,7 @@ impl PaneState {
             entries: Vec::new(),
             filtered: Vec::new(),
             selected: None,
+            selected_set: HashSet::new(),
             scroll_y: 0.0,
             scroll_target_y: 0.0,
             back: Vec::new(),
@@ -84,6 +121,11 @@ impl PaneState {
     }
 
     pub fn reload(&mut self, settings: &AppSettings, filter_query: &str) {
+        self.reload_keep_scroll(settings, filter_query, false);
+    }
+
+    pub fn reload_keep_scroll(&mut self, settings: &AppSettings, filter_query: &str, keep_scroll: bool) {
+        let prev_scroll = self.scroll_y;
         match fs_win::read_directory_fast(
             &self.dir,
             settings.show_hidden,
@@ -102,9 +144,73 @@ impl PaneState {
             }
         }
         self.apply_filter(filter_query);
-        self.scroll_y = 0.0;
-        self.scroll_target_y = 0.0;
+        if keep_scroll {
+            self.scroll_y = prev_scroll;
+            self.scroll_target_y = prev_scroll;
+        } else {
+            self.scroll_y = 0.0;
+            self.scroll_target_y = 0.0;
+            self.clear_selection();
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
         self.selected = None;
+        self.selected_set.clear();
+    }
+
+    pub fn select_single(&mut self, idx: usize) {
+        self.selected = Some(idx);
+        self.selected_set.clear();
+        self.selected_set.insert(idx);
+    }
+
+    pub fn toggle_select(&mut self, idx: usize) {
+        if !self.selected_set.remove(&idx) {
+            self.selected_set.insert(idx);
+            self.selected = Some(idx);
+        } else if self.selected == Some(idx) {
+            self.selected = self.selected_set.iter().next().copied();
+        }
+    }
+
+    pub fn select_range(&mut self, target: usize) {
+        let anchor = self.selected.unwrap_or(0);
+        let lo = anchor.min(target);
+        let hi = anchor.max(target);
+        self.selected_set.clear();
+        for i in lo..=hi {
+            if i < self.filtered.len() {
+                self.selected_set.insert(i);
+            }
+        }
+        self.selected = Some(target);
+    }
+
+    pub fn select_all(&mut self) {
+        self.selected_set.clear();
+        for i in 0..self.filtered.len() {
+            self.selected_set.insert(i);
+        }
+        if !self.filtered.is_empty() && self.selected.is_none() {
+            self.selected = Some(0);
+        }
+    }
+
+    pub fn is_selected(&self, idx: usize) -> bool {
+        self.selected_set.contains(&idx) || self.selected == Some(idx)
+    }
+
+    pub fn selected_entries(&self) -> Vec<FileEntry> {
+        if !self.selected_set.is_empty() {
+            let mut idxs: Vec<usize> = self.selected_set.iter().copied().collect();
+            idxs.sort_unstable();
+            return idxs
+                .into_iter()
+                .filter_map(|f| self.filtered.get(f).and_then(|&e| self.entries.get(e)).cloned())
+                .collect();
+        }
+        self.selected_entry().cloned().into_iter().collect()
     }
 
     pub fn apply_filter(&mut self, query: &str) {
@@ -115,8 +221,10 @@ impl PaneState {
                 self.filtered.push(idx);
             }
         }
+        let n = self.filtered.len();
+        self.selected_set.retain(|&i| i < n);
         if let Some(sel) = self.selected {
-            if sel >= self.filtered.len() {
+            if sel >= n {
                 self.selected = None;
             }
         }
@@ -189,8 +297,29 @@ impl PaneState {
         (self.total_content_height(rect, settings) - viewport).max(0.0)
     }
 
-    /// Exponential ease-out (PdfCraft/WordCraft style): critically damped, zero overshoot.
-    /// `tau = 0.055s` (55ms) gives instant launch + silky settle in ~220ms.
+    pub fn ensure_visible(&mut self, idx: usize, rect: RectF, settings: &AppSettings) {
+        let max_s = self.max_scroll(rect, settings);
+        let (item_top, item_bot, view_h) = match self.effective_mode(settings) {
+            ViewMode::List => {
+                let top = idx as f32 * ROW_H;
+                (top, top + ROW_H, (rect.h - LIST_HEADER_H - 4.0).max(ROW_H))
+            }
+            ViewMode::Grid => {
+                let cell_w = settings.icon_size + 52.0;
+                let cell_h = settings.icon_size + 46.0;
+                let cols = ((rect.w - 24.0) / cell_w).floor().max(1.0) as usize;
+                let row = idx / cols;
+                let top = row as f32 * cell_h;
+                (top, top + cell_h, (rect.h - 8.0).max(cell_h))
+            }
+        };
+        if item_top < self.scroll_target_y {
+            self.scroll_target_y = item_top.clamp(0.0, max_s);
+        } else if item_bot > self.scroll_target_y + view_h {
+            self.scroll_target_y = (item_bot - view_h).clamp(0.0, max_s);
+        }
+    }
+
     pub fn step_scroll(&mut self, dt_secs: f32) -> bool {
         let diff = self.scroll_target_y - self.scroll_y;
         if diff.abs() < 0.35 {
@@ -310,12 +439,16 @@ pub struct AppState {
     pub info_open: bool,
     pub term_open: bool,
     pub terminal: Option<ConPtyTerminal>,
+    pub watcher: Option<DirWatcher>,
     pub places: Vec<(String, PathBuf)>,
     pub drives: Vec<PathBuf>,
     pub sidebar_items: Vec<SidebarItem>,
     pub sha_btn_rect: Option<RectF>,
     pub dragging_sidebar: bool,
     pub dragging_scrollbar: Option<bool>,
+    pub drag_select: Option<DragSelect>,
+    pub typeahead: String,
+    pub typeahead_last_ms: u64,
     pub toast: Option<String>,
     pub sha_result: Arc<Mutex<Option<(PathBuf, String)>>>,
     pub sha_display: String,
@@ -334,6 +467,7 @@ impl AppState {
         let tab = TabState::new(initial_dir.clone(), &settings);
         let path_input = initial_dir.to_string_lossy().into_owned();
         let animations_enabled = query_windows_animations_enabled();
+        let watcher = DirWatcher::watch(&initial_dir, hwnd);
         let mut s = Self {
             hwnd,
             dpi,
@@ -353,12 +487,16 @@ impl AppState {
             info_open: false,
             term_open: false,
             terminal: None,
+            watcher,
             places: fs_win::default_places(),
             drives: fs_win::enumerate_drives(),
             sidebar_items: Vec::new(),
             sha_btn_rect: None,
             dragging_sidebar: false,
             dragging_scrollbar: None,
+            drag_select: None,
+            typeahead: String::new(),
+            typeahead_last_ms: 0,
             toast: None,
             sha_result: Arc::new(Mutex::new(None)),
             sha_display: String::new(),
@@ -373,6 +511,24 @@ impl AppState {
         s.apply_window_titlebar_theme();
         s.spawn_dir_size_scan();
         s
+    }
+
+    pub fn update_watcher(&mut self) {
+        let dir = self.tab().active().dir.clone();
+        if self.watcher.as_ref().map(|w| w.dir() == dir.as_path()).unwrap_or(false) {
+            return;
+        }
+        self.watcher = DirWatcher::watch(&dir, self.hwnd);
+    }
+
+    pub fn on_fs_changed(&mut self) {
+        let cfg = self.settings.clone();
+        let fq = self.filter_query.clone();
+        let tab = self.tab_mut();
+        tab.left.reload_keep_scroll(&cfg, &fq, true);
+        if let Some(r) = tab.right.as_mut() {
+            r.reload_keep_scroll(&cfg, &fq, true);
+        }
     }
 
     pub fn apply_window_titlebar_theme(&self) {
@@ -558,6 +714,7 @@ impl AppState {
             }
         }
         self.refresh_info_snippet();
+        self.update_watcher();
         self.spawn_dir_size_scan();
     }
 
@@ -575,6 +732,120 @@ impl AppState {
                 self.info_snippet = String::from_utf8_lossy(&bytes).into_owned();
             }
         }
+    }
+
+    pub fn update_drag_selection(&mut self) {
+        let Some(ds) = self.drag_select else {
+            return;
+        };
+        if !ds.active {
+            return;
+        }
+        let layout = self.compute_layout();
+        let rect = if ds.is_right {
+            layout.right_pane_rect.unwrap_or(layout.left_pane_rect)
+        } else {
+            layout.left_pane_rect
+        };
+        let drag_r = ds.rect();
+        let settings = self.settings.clone();
+        let tab = self.tab_mut();
+        tab.active_is_right = ds.is_right;
+        let pane = if ds.is_right {
+            tab.right.as_mut().unwrap_or(&mut tab.left)
+        } else {
+            &mut tab.left
+        };
+
+        pane.selected_set.clear();
+        let mut first_hit = None;
+
+        match pane.effective_mode(&settings) {
+            ViewMode::List => {
+                let list_top = rect.y + LIST_HEADER_H + 1.0;
+                let n = pane.filtered.len();
+                for f_idx in 0..n {
+                    let ry = list_top + f_idx as f32 * ROW_H - pane.scroll_y;
+                    if ry + ROW_H < rect.y || ry > rect.y + rect.h {
+                        continue;
+                    }
+                    let row_r = RectF { x: rect.x, y: ry, w: rect.w - 12.0, h: ROW_H };
+                    if drag_r.intersects(&row_r) {
+                        pane.selected_set.insert(f_idx);
+                        if first_hit.is_none() {
+                            first_hit = Some(f_idx);
+                        }
+                    }
+                }
+            }
+            ViewMode::Grid => {
+                let cell_w = settings.icon_size + 52.0;
+                let cell_h = settings.icon_size + 46.0;
+                let cols = ((rect.w - 24.0) / cell_w).floor().max(1.0) as usize;
+                for f_idx in 0..pane.filtered.len() {
+                    let col = f_idx % cols;
+                    let row = f_idx / cols;
+                    let cx = rect.x + 10.0 + col as f32 * cell_w;
+                    let cy = rect.y + 10.0 + row as f32 * cell_h - pane.scroll_y;
+                    if cy + cell_h < rect.y || cy > rect.y + rect.h {
+                        continue;
+                    }
+                    let cell_r = RectF { x: cx, y: cy, w: cell_w - 8.0, h: cell_h - 8.0 };
+                    if drag_r.intersects(&cell_r) {
+                        pane.selected_set.insert(f_idx);
+                        if first_hit.is_none() {
+                            first_hit = Some(f_idx);
+                        }
+                    }
+                }
+            }
+        }
+        pane.selected = first_hit;
+    }
+
+    /// Keyboard type-ahead in active pane: jumps to matching item and auto-scrolls smoothly.
+    pub fn handle_typeahead_char(&mut self, ch: char, now_ms: u64) -> bool {
+        if now_ms.saturating_sub(self.typeahead_last_ms) > 900 {
+            self.typeahead.clear();
+        }
+        self.typeahead_last_ms = now_ms;
+        self.typeahead.push(ch.to_ascii_lowercase());
+
+        let q = self.typeahead.clone();
+        let layout = self.compute_layout();
+        let is_right = self.tab().active_is_right;
+        let rect = if is_right {
+            layout.right_pane_rect.unwrap_or(layout.left_pane_rect)
+        } else {
+            layout.left_pane_rect
+        };
+        let settings = self.settings.clone();
+        let anim_on = self.animations_enabled;
+
+        let pane = self.tab_mut().active_mut();
+        let matched = pane
+            .filtered
+            .iter()
+            .enumerate()
+            .find(|(_, &e_idx)| pane.entries[e_idx].name_lower.starts_with(&q))
+            .or_else(|| {
+                pane.filtered
+                    .iter()
+                    .enumerate()
+                    .find(|(_, &e_idx)| pane.entries[e_idx].name_lower.contains(&q))
+            })
+            .map(|(f_idx, _)| f_idx);
+
+        if let Some(idx) = matched {
+            pane.select_single(idx);
+            pane.ensure_visible(idx, rect, &settings);
+            if !anim_on {
+                pane.scroll_y = pane.scroll_target_y;
+            }
+            self.refresh_info_snippet();
+            return anim_on && (pane.scroll_target_y - pane.scroll_y).abs() > 0.5;
+        }
+        false
     }
 
     pub fn toggle_split(&mut self) {
@@ -761,6 +1032,7 @@ impl AppState {
             let fq = self.filter_query.clone();
             self.tab_mut().active_mut().navigate(dir, &cfg, &fq);
             self.path_input = self.tab().active().dir.to_string_lossy().into_owned();
+            self.update_watcher();
             self.spawn_dir_size_scan();
         }
         if let Ok(mut g) = self.sha_result.lock() {
@@ -770,13 +1042,15 @@ impl AppState {
         }
     }
 
-    /// Executes a command chosen from the modal popup menu (menu itself runs outside RefCell borrow!).
-    pub fn apply_context_menu_cmd(&mut self, cmd: i32, entry: FileEntry) -> Option<PathBuf> {
+    pub fn apply_context_menu_cmd(&mut self, cmd: i32, entries: Vec<FileEntry>) -> Vec<PathBuf> {
+        let Some(primary) = entries.first().cloned() else {
+            return Vec::new();
+        };
         match cmd {
-            1 => self.activate_entry(entry),
-            2 => self.open_in_split(entry.path),
+            1 => self.activate_entry(primary),
+            2 => self.open_in_split(primary.path),
             3 => {
-                let s = entry.path.to_string_lossy().into_owned();
+                let s = primary.path.to_string_lossy().into_owned();
                 let pinned = self.settings.toggle_pin(&s);
                 self.toast = Some(if pinned {
                     "Pinned to Sidebar".to_string()
@@ -784,10 +1058,10 @@ impl AppState {
                     "Unpinned from Sidebar".to_string()
                 });
             }
-            4 => self.copy_or_move_to_other(entry.path, false),
-            5 => self.copy_or_move_to_other(entry.path, true),
+            4 => self.copy_or_move_many(entries.into_iter().map(|e| e.path).collect(), false),
+            5 => self.copy_or_move_many(entries.into_iter().map(|e| e.path).collect(), true),
             6 => self.duplicate_selected(),
-            7 => match fs_win::create_symlink_for(&entry.path) {
+            7 => match fs_win::create_symlink_for(&primary.path) {
                 Ok(link) => {
                     self.undo.push(UndoAction::Created { path: link });
                     self.reload_all_tabs();
@@ -795,27 +1069,31 @@ impl AppState {
                 }
                 Err(e) => self.toast = Some(format!("Symlink failed (enable Developer Mode): {e}")),
             },
-            8 => match fs_win::trash_path(&entry.path) {
-                Ok(()) => {
-                    self.reload_all_tabs();
-                    self.toast = Some("Moved to Recycle Bin".to_string());
+            8 => {
+                let mut ok_count = 0usize;
+                for e in &entries {
+                    if fs_win::trash_path(&e.path).is_ok() {
+                        ok_count += 1;
+                    }
                 }
-                Err(e) => self.toast = Some(e),
-            },
-            9 => return Some(entry.path), // caller displays MessageBoxW outside RefCell borrow
+                self.reload_all_tabs();
+                self.toast = Some(format!("Moved {ok_count} item(s) to Recycle Bin"));
+            }
+            9 => return entries.into_iter().map(|e| e.path).collect(),
             _ => {}
         }
-        None
+        Vec::new()
     }
 
-    pub fn execute_permanent_delete(&mut self, path: PathBuf) {
-        match fs_win::permanent_delete(&path) {
-            Ok(()) => {
-                self.reload_all_tabs();
-                self.toast = Some("Permanently deleted".to_string());
+    pub fn execute_permanent_delete_many(&mut self, paths: Vec<PathBuf>) {
+        let mut deleted = 0usize;
+        for p in paths {
+            if fs_win::permanent_delete(&p).is_ok() {
+                deleted += 1;
             }
-            Err(e) => self.toast = Some(format!("Delete failed: {e}")),
         }
+        self.reload_all_tabs();
+        self.toast = Some(format!("Permanently deleted {deleted} item(s)"));
     }
 
     pub fn activate_entry(&mut self, entry: FileEntry) {
@@ -829,29 +1107,31 @@ impl AppState {
         }
     }
 
-    pub fn copy_or_move_to_other(&mut self, src: PathBuf, is_move: bool) {
+    pub fn copy_or_move_many(&mut self, srcs: Vec<PathBuf>, is_move: bool) {
         let Some(dest_dir) = self.tab().other_dir() else {
             self.toast = Some("Open Split View (F3) first".to_string());
             return;
         };
-        let res = if is_move {
-            fs_win::move_to_dir(&src, &dest_dir).map(|dest| {
-                self.undo.push(UndoAction::Move { from: src, to: dest });
-                "Moved to other pane"
-            })
-        } else {
-            fs_win::copy_recursive(&src, &dest_dir).map(|dest| {
-                self.undo.push(UndoAction::Created { path: dest });
-                "Copied to other pane"
-            })
-        };
-        match res {
-            Ok(msg) => {
-                self.reload_all_tabs();
-                self.toast = Some(msg.to_string());
+        let mut count = 0usize;
+        for src in srcs {
+            let res = if is_move {
+                fs_win::move_to_dir(&src, &dest_dir).map(|dest| {
+                    self.undo.push(UndoAction::Move { from: src, to: dest });
+                })
+            } else {
+                fs_win::copy_recursive(&src, &dest_dir).map(|dest| {
+                    self.undo.push(UndoAction::Created { path: dest });
+                })
+            };
+            if res.is_ok() {
+                count += 1;
             }
-            Err(e) => self.toast = Some(format!("Transfer failed: {e}")),
         }
+        self.reload_all_tabs();
+        self.toast = Some(format!(
+            "{} {count} item(s) to other pane",
+            if is_move { "Moved" } else { "Copied" }
+        ));
     }
 
     pub fn duplicate_selected(&mut self) {
@@ -880,8 +1160,7 @@ impl AppState {
     }
 }
 
-/// Runs the native Win32 context menu OUTSIDE any RefCell borrow (prevents modal re-entrancy panic).
-pub fn run_modal_context_menu(hwnd: HWND, x_phys: i32, y_phys: i32) -> i32 {
+pub fn run_modal_context_menu(hwnd: HWND, x_phys: i32, y_phys: i32, count: usize) -> i32 {
     let mut pt = POINT { x: x_phys, y: y_phys };
     unsafe {
         let _ = ClientToScreen(hwnd, &mut pt);
@@ -892,17 +1171,18 @@ pub fn run_modal_context_menu(hwnd: HWND, x_phys: i32, y_phys: i32) -> i32 {
             let w: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = AppendMenuW(hmenu, MF_STRING, id, PCWSTR(w.as_ptr()));
         };
+        let suffix = if count > 1 { format!(" ({count} items)") } else { String::new() };
         add(1, "Open");
         add(2, "Open in Split View");
         add(3, "Pin / Unpin in Sidebar");
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        add(4, "Copy to Other Pane");
-        add(5, "Move to Other Pane");
+        add(4, &format!("Copy to Other Pane{suffix}"));
+        add(5, &format!("Move to Other Pane{suffix}"));
         add(6, "Duplicate (Ctrl+Shift+D)");
         add(7, "Create Symlink");
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        add(8, "Move to Recycle Bin");
-        add(9, "Delete Permanently (Shift+Del)…");
+        add(8, &format!("Move to Recycle Bin{suffix}"));
+        add(9, &format!("Delete Permanently{suffix} (Shift+Del)…"));
 
         let chosen = TrackPopupMenu(
             hmenu,
@@ -918,15 +1198,17 @@ pub fn run_modal_context_menu(hwnd: HWND, x_phys: i32, y_phys: i32) -> i32 {
     }
 }
 
-/// Runs permanent delete confirmation MessageBoxW OUTSIDE any RefCell borrow.
-pub fn run_modal_confirm_delete(hwnd: HWND, path: &std::path::Path) -> bool {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("item");
-    let msg: Vec<u16> = format!(
-        "Permanently delete “{name}”?\nThis skips the Recycle Bin and cannot be undone."
-    )
-    .encode_utf16()
-    .chain(std::iter::once(0))
-    .collect();
+pub fn run_modal_confirm_delete_many(hwnd: HWND, paths: &[PathBuf]) -> bool {
+    let msg_text = if paths.len() == 1 {
+        let name = paths[0].file_name().and_then(|n| n.to_str()).unwrap_or("item");
+        format!("Permanently delete “{name}”?\nThis skips the Recycle Bin and cannot be undone.")
+    } else {
+        format!(
+            "Permanently delete {} selected items?\nThis skips the Recycle Bin and cannot be undone.",
+            paths.len()
+        )
+    };
+    let msg: Vec<u16> = msg_text.encode_utf16().chain(std::iter::once(0)).collect();
     let title: Vec<u16> = "Delete Permanently"
         .encode_utf16()
         .chain(std::iter::once(0))

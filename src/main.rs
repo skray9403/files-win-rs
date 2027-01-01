@@ -5,16 +5,18 @@ mod conpty;
 mod fs_win;
 mod renderer;
 mod settings;
+mod watcher;
 
 use app::{
-    run_modal_confirm_delete, run_modal_context_menu, term_grid_dims, AppState, FocusArea,
-    LIST_HEADER_H, ROW_H, WM_APP_DIR_SIZES, WM_APP_SHA_DONE,
+    run_modal_confirm_delete_many, run_modal_context_menu, term_grid_dims, AppState, DragSelect,
+    FocusArea, LIST_HEADER_H, ROW_H, WM_APP_DIR_SIZES, WM_APP_SHA_DONE,
 };
 use conpty::{WM_APP_TERM_DIRTY, WM_APP_TERM_EXITED};
 use renderer::D2DRenderer;
 use settings::{SortField, ViewMode};
 use std::cell::RefCell;
 use std::path::PathBuf;
+use watcher::WM_APP_FS_CHANGED;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
@@ -176,6 +178,11 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             CTX.with(|c| {
                 if let Ok(mut guard) = c.try_borrow_mut() {
                     if let Some(ctx) = guard.as_mut() {
+                        // Clear expired type-ahead pill
+                        let now = unsafe { GetTickCount64() };
+                        if !ctx.app.typeahead.is_empty() && now.saturating_sub(ctx.app.typeahead_last_ms) > 1200 {
+                            ctx.app.typeahead.clear();
+                        }
                         ctx.renderer.render(&mut ctx.app);
                     }
                 }
@@ -214,6 +221,19 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 unsafe {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_APP_FS_CHANGED => {
+            CTX.with(|c| {
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(ctx) = guard.as_mut() {
+                        ctx.app.on_fs_changed();
+                    }
+                }
+            });
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
@@ -277,6 +297,15 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                             ctx.app.settings.sidebar_width = x.clamp(150.0, 380.0);
                         } else if let Some(is_right) = ctx.app.dragging_scrollbar {
                             scroll_pane_to_y(&mut ctx.app, is_right, y);
+                        } else if let Some(ds) = ctx.app.drag_select.as_mut() {
+                            ds.cur_x = x;
+                            ds.cur_y = y;
+                            if !ds.active && ((x - ds.start_x).abs() > 5.0 || (y - ds.start_y).abs() > 5.0) {
+                                ds.active = true;
+                            }
+                            if ds.active {
+                                ctx.app.update_drag_selection();
+                            }
                         }
                         unsafe {
                             let _ = InvalidateRect(hwnd, None, false);
@@ -303,43 +332,61 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                                 let _ = ReleaseCapture();
                             }
                         }
+                        if let Some(ds) = ctx.app.drag_select.take() {
+                            if ds.active {
+                                ctx.app.refresh_info_snippet();
+                            }
+                            unsafe {
+                                let _ = ReleaseCapture();
+                            }
+                        }
                     }
                 }
-            });
-            LRESULT(0)
-        }
-        WM_RBUTTONUP => {
-            // Select item, DROP RefCell borrow, run modal popup menu safely, then re-borrow!
-            let px = loword(lparam.0) as i32;
-            let py = hiword(lparam.0) as i32;
-            let selected_entry = CTX.with(|c| {
-                let mut guard = c.try_borrow_mut().ok()?;
-                let ctx = guard.as_mut()?;
-                let scale = 96.0 / ctx.app.dpi.max(96.0);
-                select_at_point(&mut ctx.app, px as f32 * scale, py as f32 * scale);
-                ctx.app.tab().active().selected_entry().cloned()
             });
             unsafe {
                 let _ = InvalidateRect(hwnd, None, false);
             }
-            if let Some(entry) = selected_entry {
-                let cmd = run_modal_context_menu(hwnd, px, py);
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let px = loword(lparam.0) as i32;
+            let py = hiword(lparam.0) as i32;
+            let selected_entries = CTX.with(|c| {
+                let mut guard = c.try_borrow_mut().ok()?;
+                let ctx = guard.as_mut()?;
+                let scale = 96.0 / ctx.app.dpi.max(96.0);
+                // Preserve multi-selection if right-clicking an already-selected item
+                let hit = hit_test_pane(&ctx.app, px as f32 * scale, py as f32 * scale);
+                if let Some((is_right, idx)) = hit {
+                    ctx.app.tab_mut().active_is_right = is_right;
+                    if !ctx.app.tab().active().is_selected(idx) {
+                        ctx.app.tab_mut().active_mut().select_single(idx);
+                    }
+                }
+                let list = ctx.app.tab().active().selected_entries();
+                (!list.is_empty()).then_some(list)
+            });
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            if let Some(entries) = selected_entries {
+                let cmd = run_modal_context_menu(hwnd, px, py, entries.len());
                 if cmd > 0 {
                     let pending_delete = CTX.with(|c| {
                         let mut guard = c.try_borrow_mut().ok()?;
                         let ctx = guard.as_mut()?;
-                        ctx.app.apply_context_menu_cmd(cmd, entry)
-                    });
-                    if let Some(del_path) = pending_delete {
-                        if run_modal_confirm_delete(hwnd, &del_path) {
-                            CTX.with(|c| {
-                                if let Ok(mut guard) = c.try_borrow_mut() {
-                                    if let Some(ctx) = guard.as_mut() {
-                                        ctx.app.execute_permanent_delete(del_path);
-                                    }
+                        Some(ctx.app.apply_context_menu_cmd(cmd, entries))
+                    })
+                    .unwrap_or_default();
+
+                    if !pending_delete.is_empty() && run_modal_confirm_delete_many(hwnd, &pending_delete) {
+                        CTX.with(|c| {
+                            if let Ok(mut guard) = c.try_borrow_mut() {
+                                if let Some(ctx) = guard.as_mut() {
+                                    ctx.app.execute_permanent_delete_many(pending_delete);
                                 }
-                            });
-                        }
+                            }
+                        });
                     }
                     unsafe {
                         let _ = InvalidateRect(hwnd, None, false);
@@ -349,7 +396,6 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            // Scroll whichever pane the mouse cursor is hovering over (not just the selected pane!)
             let raw_delta = hiword(wparam.0 as isize) as f32;
             let mut pt = POINT {
                 x: loword(lparam.0) as i32,
@@ -371,7 +417,6 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                         let my = pt.y as f32 * scale;
                         let layout = ctx.app.compute_layout();
 
-                        // Determine hovered pane (right pane if cursor is inside it, else left pane)
                         let (scroll_right, rect) = if let Some(rr) = layout.right_pane_rect {
                             if rr.contains(mx, my) {
                                 (true, rr)
@@ -384,9 +429,6 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
 
                         let settings = ctx.app.settings.clone();
                         let anim_on = ctx.app.animations_enabled;
-                        // PdfCraft / WordCraft Windows wheel tuning:
-                        // - Standard notched wheel (|delta| >= 120): 100 DIPs/notch + smooth 55ms exp ease-out
-                        // - Precision Touchpad (|delta| < 120): 1:1 direct scroll with zero lag
                         let is_touchpad = raw_delta.abs() < 120.0;
                         let step = -(raw_delta / 120.0) * 100.0;
 
@@ -420,21 +462,28 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
-            let pending_delete = CTX.with(|c| {
-                let mut guard = c.try_borrow_mut().ok()?;
-                let ctx = guard.as_mut()?;
+            let (pending_delete, start_timer) = CTX.with(|c| {
+                let Ok(mut guard) = c.try_borrow_mut() else {
+                    return (Vec::new(), false);
+                };
+                let Some(ctx) = guard.as_mut() else {
+                    return (Vec::new(), false);
+                };
                 handle_keydown(&mut ctx.app, vk)
             });
-            if let Some(del_path) = pending_delete {
-                if run_modal_confirm_delete(hwnd, &del_path) {
-                    CTX.with(|c| {
-                        if let Ok(mut guard) = c.try_borrow_mut() {
-                            if let Some(ctx) = guard.as_mut() {
-                                ctx.app.execute_permanent_delete(del_path);
-                            }
-                        }
-                    });
+            if start_timer {
+                unsafe {
+                    let _ = SetTimer(hwnd, SCROLL_TIMER_ID, 8, None);
                 }
+            }
+            if !pending_delete.is_empty() && run_modal_confirm_delete_many(hwnd, &pending_delete) {
+                CTX.with(|c| {
+                    if let Ok(mut guard) = c.try_borrow_mut() {
+                        if let Some(ctx) = guard.as_mut() {
+                            ctx.app.execute_permanent_delete_many(pending_delete);
+                        }
+                    }
+                });
             }
             unsafe {
                 let _ = InvalidateRect(hwnd, None, false);
@@ -443,15 +492,21 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         }
         WM_CHAR => {
             let ch = char::from_u32(wparam.0 as u32);
+            let mut start_timer = false;
             CTX.with(|c| {
                 if let Ok(mut guard) = c.try_borrow_mut() {
                     if let Some(ctx) = guard.as_mut() {
                         if let Some(ch) = ch {
-                            handle_char(&mut ctx.app, ch);
+                            start_timer = handle_char(&mut ctx.app, ch);
                         }
                     }
                 }
             });
+            if start_timer {
+                unsafe {
+                    let _ = SetTimer(hwnd, SCROLL_TIMER_ID, 8, None);
+                }
+            }
             unsafe {
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -651,24 +706,58 @@ fn handle_left_click(app: &mut AppState, x: f32, y: f32) {
             }
             return;
         }
-    }
 
-    if let Some((is_right, idx)) = select_at_point(app, x, y) {
+        // Start potential rubber-band drag selection inside this pane
         app.focus = FocusArea::Pane;
-        let now = unsafe { GetTickCount64() };
-        if app.last_click_idx == Some((is_right, idx)) && now.saturating_sub(app.last_click_time) < 420 {
-            if let Some(entry) = app.tab().active().selected_entry().cloned() {
-                app.activate_entry(entry);
-            }
-            app.last_click_idx = None;
-        } else {
-            app.last_click_idx = Some((is_right, idx));
-            app.last_click_time = now;
+        app.tab_mut().active_is_right = is_right;
+        app.drag_select = Some(DragSelect {
+            is_right,
+            start_x: x,
+            start_y: y,
+            cur_x: x,
+            cur_y: y,
+            active: false,
+        });
+        unsafe {
+            SetCapture(app.hwnd);
         }
+
+        let ctrl = key_down(VK_CONTROL.0);
+        let shift = key_down(VK_SHIFT.0);
+        if let Some((_, idx)) = hit_test_pane(app, x, y) {
+            if ctrl {
+                app.tab_mut().active_mut().toggle_select(idx);
+            } else if shift {
+                app.tab_mut().active_mut().select_range(idx);
+            } else {
+                app.tab_mut().active_mut().select_single(idx);
+                let now = unsafe { GetTickCount64() };
+                if app.last_click_idx == Some((is_right, idx))
+                    && now.saturating_sub(app.last_click_time) < 420
+                {
+                    app.drag_select = None;
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    if let Some(entry) = app.tab().active().selected_entry().cloned() {
+                        app.activate_entry(entry);
+                    }
+                    app.last_click_idx = None;
+                    return;
+                }
+                app.last_click_idx = Some((is_right, idx));
+                app.last_click_time = now;
+            }
+            app.sync_path_and_terminal();
+        } else {
+            app.tab_mut().active_mut().clear_selection();
+            app.refresh_info_snippet();
+        }
+        return;
     }
 }
 
-fn select_at_point(app: &mut AppState, x: f32, y: f32) -> Option<(bool, usize)> {
+fn hit_test_pane(app: &AppState, x: f32, y: f32) -> Option<(bool, usize)> {
     let layout = app.compute_layout();
     let (is_right, rect) = if let Some(rr) = layout.right_pane_rect {
         if rr.contains(x, y) {
@@ -684,11 +773,15 @@ fn select_at_point(app: &mut AppState, x: f32, y: f32) -> Option<(bool, usize)> 
         return None;
     };
 
-    app.tab_mut().active_is_right = is_right;
-    let mode = app.tab().active().effective_mode(&app.settings);
+    let pane = if is_right {
+        app.tab().right.as_ref().unwrap_or(&app.tab().left)
+    } else {
+        &app.tab().left
+    };
+    let mode = pane.effective_mode(&app.settings);
     let icon_size = app.settings.icon_size;
-    let scroll_y = app.tab().active().scroll_y;
-    let count = app.tab().active().filtered.len();
+    let scroll_y = pane.scroll_y;
+    let count = pane.filtered.len();
 
     let hit = match mode {
         ViewMode::List => {
@@ -714,39 +807,36 @@ fn select_at_point(app: &mut AppState, x: f32, y: f32) -> Option<(bool, usize)> 
             }
         }
     };
-
-    app.tab_mut().active_mut().selected = hit;
-    app.sync_path_and_terminal();
     hit.map(|i| (is_right, i))
 }
 
-fn handle_keydown(app: &mut AppState, vk: u16) -> Option<PathBuf> {
+fn handle_keydown(app: &mut AppState, vk: u16) -> (Vec<PathBuf>, bool) {
     let ctrl = key_down(VK_CONTROL.0);
     let shift = key_down(VK_SHIFT.0);
     let alt = key_down(VK_MENU.0);
 
     if vk == VK_F3.0 {
         app.toggle_split();
-        return None;
+        return (Vec::new(), false);
     }
     if vk == VK_F4.0 {
         app.toggle_terminal();
-        return None;
+        return (Vec::new(), false);
     }
     if vk == VK_F9.0 || (ctrl && shift && vk == b'P' as u16) {
         app.info_open = !app.info_open;
         app.refresh_info_snippet();
-        return None;
+        return (Vec::new(), false);
     }
     if ctrl && shift && vk == b'T' as u16 {
         app.toggle_theme();
-        return None;
+        return (Vec::new(), false);
     }
 
     if app.focus == FocusArea::Terminal {
         if vk == VK_ESCAPE.0 {
             app.focus = FocusArea::Pane;
-            return None;
+            return (Vec::new(), false);
         }
         if let Some(term) = app.terminal.as_ref() {
             match vk {
@@ -760,7 +850,7 @@ fn handle_keydown(app: &mut AppState, vk: u16) -> Option<PathBuf> {
                 _ => {}
             }
         }
-        return None;
+        return (Vec::new(), false);
     }
 
     if app.focus == FocusArea::PathBar {
@@ -781,7 +871,7 @@ fn handle_keydown(app: &mut AppState, vk: u16) -> Option<PathBuf> {
         } else if vk == VK_BACK.0 {
             app.path_input.pop();
         }
-        return None;
+        return (Vec::new(), false);
     }
 
     if app.focus == FocusArea::FilterBar {
@@ -791,10 +881,12 @@ fn handle_keydown(app: &mut AppState, vk: u16) -> Option<PathBuf> {
             app.filter_query.pop();
             app.apply_filter_to_active_tab();
         }
-        return None;
+        return (Vec::new(), false);
     }
 
-    if ctrl && shift && vk == b'I' as u16 {
+    if ctrl && vk == b'A' as u16 {
+        app.tab_mut().active_mut().select_all();
+    } else if ctrl && shift && vk == b'I' as u16 {
         app.toggle_filter();
     } else if ctrl && vk == b'L' as u16 {
         app.focus = FocusArea::PathBar;
@@ -810,9 +902,14 @@ fn handle_keydown(app: &mut AppState, vk: u16) -> Option<PathBuf> {
     } else if ctrl && shift && vk == b'D' as u16 {
         app.duplicate_selected();
     } else if shift && vk == VK_DELETE.0 {
-        if let Some(e) = app.tab().active().selected_entry().cloned() {
-            return Some(e.path);
-        }
+        let paths: Vec<PathBuf> = app
+            .tab()
+            .active()
+            .selected_entries()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        return (paths, false);
     } else if ctrl && vk == VK_OEM_PLUS.0 {
         app.adjust_zoom(Some(12.0));
     } else if ctrl && vk == VK_OEM_MINUS.0 {
@@ -844,29 +941,52 @@ fn handle_keydown(app: &mut AppState, vk: u16) -> Option<PathBuf> {
         if let Some(e) = app.tab().active().selected_entry().cloned() {
             app.activate_entry(e);
         }
-    } else if vk == VK_DOWN.0 {
+    } else if vk == VK_DOWN.0 || vk == VK_UP.0 {
+        let layout = app.compute_layout();
+        let is_right = app.tab().active_is_right;
+        let rect = if is_right {
+            layout.right_pane_rect.unwrap_or(layout.left_pane_rect)
+        } else {
+            layout.left_pane_rect
+        };
+        let settings = app.settings.clone();
+        let anim_on = app.animations_enabled;
         let pane = app.tab_mut().active_mut();
         if !pane.filtered.is_empty() {
-            pane.selected = Some(match pane.selected {
-                Some(i) => (i + 1).min(pane.filtered.len() - 1),
-                None => 0,
-            });
+            let next = if vk == VK_DOWN.0 {
+                match pane.selected {
+                    Some(i) => (i + 1).min(pane.filtered.len() - 1),
+                    None => 0,
+                }
+            } else {
+                match pane.selected {
+                    Some(i) => i.saturating_sub(1),
+                    None => 0,
+                }
+            };
+            if shift {
+                pane.select_range(next);
+            } else {
+                pane.select_single(next);
+            }
+            pane.ensure_visible(next, rect, &settings);
+            let need_timer = if !anim_on {
+                pane.scroll_y = pane.scroll_target_y;
+                false
+            } else {
+                (pane.scroll_target_y - pane.scroll_y).abs() > 0.5
+            };
+            if need_timer {
+                app.last_anim_tick_ms = unsafe { GetTickCount64() };
+            }
             app.refresh_info_snippet();
-        }
-    } else if vk == VK_UP.0 {
-        let pane = app.tab_mut().active_mut();
-        if !pane.filtered.is_empty() {
-            pane.selected = Some(match pane.selected {
-                Some(i) => i.saturating_sub(1),
-                None => 0,
-            });
-            app.refresh_info_snippet();
+            return (Vec::new(), need_timer);
         }
     }
-    None
+    (Vec::new(), false)
 }
 
-fn handle_char(app: &mut AppState, ch: char) {
+fn handle_char(app: &mut AppState, ch: char) -> bool {
     match app.focus {
         FocusArea::Terminal => {
             if let Some(term) = app.terminal.as_ref() {
@@ -875,18 +995,31 @@ fn handle_char(app: &mut AppState, ch: char) {
                     term.send_bytes(ch.encode_utf8(&mut buf).as_bytes());
                 }
             }
+            false
         }
         FocusArea::PathBar => {
             if !ch.is_control() {
                 app.path_input.push(ch);
             }
+            false
         }
         FocusArea::FilterBar => {
             if !ch.is_control() {
                 app.filter_query.push(ch);
                 app.apply_filter_to_active_tab();
             }
+            false
         }
-        FocusArea::Pane => {}
+        FocusArea::Pane => {
+            if !ch.is_control() && !key_down(VK_CONTROL.0) && !key_down(VK_MENU.0) {
+                let now = unsafe { GetTickCount64() };
+                let need_timer = app.handle_typeahead_char(ch, now);
+                if need_timer {
+                    app.last_anim_tick_ms = now;
+                }
+                return need_timer;
+            }
+            false
+        }
     }
 }

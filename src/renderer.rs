@@ -332,6 +332,14 @@ impl D2DRenderer {
             self.fill_rect(RectF { x: rrect.x, y: rrect.y, w: 1.0, h: rrect.h }, theme.border);
         }
 
+        if let Some(ds) = app.drag_select {
+            if ds.active {
+                let r = ds.rect();
+                self.fill_round(r, 3.0, rgba(0x35, 0x84, 0xe4, 0.16));
+                self.stroke_round(r, 3.0, theme.accent);
+            }
+        }
+
         app.sha_btn_rect = None;
         if let Some(ir) = layout.info_rect {
             self.draw_info_panel(app, ir, &theme, &dir_sizes);
@@ -709,7 +717,7 @@ impl D2DRenderer {
             let ry = list_top + f_idx as f32 * ROW_H - pane.scroll_y;
             let row_rect = RectF { x: rect.x, y: ry, w: rect.w - 12.0, h: ROW_H };
 
-            let is_sel = pane.selected == Some(f_idx);
+            let is_sel = pane.is_selected(f_idx);
             let is_hov = row_rect.contains(mx, my);
             if is_sel {
                 self.fill_rect(row_rect, t.accent_soft);
@@ -769,7 +777,7 @@ impl D2DRenderer {
             let cy = rect.y + 10.0 + row as f32 * cell_h - pane.scroll_y;
             let cell = RectF { x: cx, y: cy, w: cell_w - 8.0, h: cell_h - 8.0 };
 
-            if pane.selected == Some(f_idx) {
+            if pane.is_selected(f_idx) {
                 self.fill_round(cell, 10.0, t.accent_soft);
             } else if cell.contains(mx, my) {
                 self.fill_round(cell, 10.0, t.hover);
@@ -948,7 +956,15 @@ impl D2DRenderer {
         self.fill_rect(rect, t.header_bg);
         self.fill_rect(RectF { x: rect.x, y: rect.y, w: rect.w, h: 1.0 }, t.border);
         let pane = app.tab().active();
-        let mut msg = format!("{} items", pane.filtered.len());
+        let sel_count = pane.selected_set.len();
+        let mut msg = if sel_count > 1 {
+            format!("{} items  •  {} selected", pane.filtered.len(), sel_count)
+        } else {
+            format!("{} items", pane.filtered.len())
+        };
+        if !app.typeahead.is_empty() {
+            msg.push_str(&format!("  •  Jump: “{}”", app.typeahead));
+        }
         if pane.auto_list {
             msg.push_str(&format!("  •  Auto List (>{})", app.settings.auto_list_threshold));
         }
