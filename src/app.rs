@@ -14,13 +14,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const WM_APP_SHA_DONE: u32 = WM_APP + 3;
 
-pub const HEADER_H: f32 = 42.0;
-pub const TABBAR_H: f32 = 28.0;
-pub const STATUS_H: f32 = 24.0;
-pub const FILTER_H: f32 = 34.0;
-pub const TERM_H: f32 = 220.0;
-pub const INFO_W: f32 = 260.0;
-pub const ROW_H: f32 = 26.0;
+pub const HEADER_H: f32 = 46.0;
+pub const TABBAR_H: f32 = 30.0;
+pub const STATUS_H: f32 = 26.0;
+pub const FILTER_H: f32 = 38.0;
+pub const TERM_H: f32 = 228.0;
+pub const INFO_W: f32 = 272.0;
+pub const ROW_H: f32 = 32.0;
+pub const SIDEBAR_ROW_H: f32 = 28.0;
+pub const LIST_HEADER_H: f32 = 28.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusArea {
@@ -156,6 +158,27 @@ impl PaneState {
             settings.view_mode
         }
     }
+
+    pub fn total_content_height(&self, rect: RectF, settings: &AppSettings) -> f32 {
+        match self.effective_mode(settings) {
+            ViewMode::List => self.filtered.len() as f32 * ROW_H,
+            ViewMode::Grid => {
+                let cell_w = settings.icon_size + 52.0;
+                let cell_h = settings.icon_size + 46.0;
+                let cols = ((rect.w - 24.0) / cell_w).floor().max(1.0) as usize;
+                let rows = (self.filtered.len() + cols - 1) / cols;
+                rows as f32 * cell_h + 16.0
+            }
+        }
+    }
+
+    pub fn max_scroll(&self, rect: RectF, settings: &AppSettings) -> f32 {
+        let viewport = match self.effective_mode(settings) {
+            ViewMode::List => (rect.h - LIST_HEADER_H - 4.0).max(1.0),
+            ViewMode::Grid => (rect.h - 8.0).max(1.0),
+        };
+        (self.total_content_height(rect, settings) - viewport).max(0.0)
+    }
 }
 
 pub struct TabState {
@@ -210,8 +233,16 @@ impl TabState {
 #[derive(Debug, Clone)]
 pub struct SidebarItem {
     pub label: String,
+    pub icon: &'static str,
     pub path: PathBuf,
     pub section: u8,
+    pub rect: RectF,
+}
+
+#[derive(Debug, Clone)]
+pub struct BreadcrumbCrumb {
+    pub label: String,
+    pub path: PathBuf,
     pub rect: RectF,
 }
 
@@ -241,14 +272,18 @@ pub struct Layout {
 
 pub struct AppState {
     pub hwnd: HWND,
+    pub dpi: f32,
     pub width: f32,
     pub height: f32,
+    pub mouse_x: f32,
+    pub mouse_y: f32,
     pub settings: AppSettings,
     pub undo: UndoStack,
     pub tabs: Vec<TabState>,
     pub active_tab: usize,
     pub focus: FocusArea,
     pub path_input: String,
+    pub breadcrumbs: Vec<BreadcrumbCrumb>,
     pub filter_open: bool,
     pub filter_query: String,
     pub info_open: bool,
@@ -258,6 +293,7 @@ pub struct AppState {
     pub drives: Vec<PathBuf>,
     pub sidebar_items: Vec<SidebarItem>,
     pub dragging_sidebar: bool,
+    pub dragging_scrollbar: Option<bool>, // Some(is_right)
     pub toast: Option<String>,
     pub sha_result: Arc<Mutex<Option<(PathBuf, String)>>>,
     pub sha_display: String,
@@ -267,20 +303,24 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(hwnd: HWND, initial_dir: PathBuf) -> Self {
+    pub fn new(hwnd: HWND, dpi: f32, initial_dir: PathBuf) -> Self {
         let settings = AppSettings::load();
         let tab = TabState::new(initial_dir.clone(), &settings);
         let path_input = initial_dir.to_string_lossy().into_owned();
         Self {
             hwnd,
+            dpi,
             width: 1180.0,
             height: 740.0,
+            mouse_x: -1.0,
+            mouse_y: -1.0,
             settings,
             undo: UndoStack::default(),
             tabs: vec![tab],
             active_tab: 0,
             focus: FocusArea::Pane,
             path_input,
+            breadcrumbs: Vec::new(),
             filter_open: false,
             filter_query: String::new(),
             info_open: false,
@@ -290,6 +330,7 @@ impl AppState {
             drives: fs_win::enumerate_drives(),
             sidebar_items: Vec::new(),
             dragging_sidebar: false,
+            dragging_scrollbar: None,
             toast: None,
             sha_result: Arc::new(Mutex::new(None)),
             sha_display: String::new(),
@@ -308,7 +349,7 @@ impl AppState {
     }
 
     pub fn compute_layout(&self) -> Layout {
-        let sw = self.settings.sidebar_width.clamp(140.0, 380.0);
+        let sw = self.settings.sidebar_width.clamp(150.0, 380.0);
         let sidebar_rect = RectF { x: 0.0, y: 0.0, w: sw, h: self.height };
         let divider_rect = RectF { x: sw - 3.0, y: 0.0, w: 6.0, h: self.height };
 
@@ -341,7 +382,7 @@ impl AppState {
         let (panes_w, info_rect, sha_btn_rect) = if self.info_open {
             let iw = INFO_W.min(cw * 0.4);
             let ir = RectF { x: cx + cw - iw, y: content_top, w: iw, h: content_h };
-            let sbr = RectF { x: ir.x + 12.0, y: ir.y + 260.0, w: ir.w - 24.0, h: 28.0 };
+            let sbr = RectF { x: ir.x + 14.0, y: ir.y + 274.0, w: ir.w - 28.0, h: 32.0 };
             (cw - iw, Some(ir), Some(sbr))
         } else {
             (cw, None, None)
@@ -358,24 +399,24 @@ impl AppState {
         };
 
         let by = 7.0;
-        let bh = 28.0;
-        let bw = 30.0;
-        let btn_back = RectF { x: cx + 8.0, y: by, w: bw, h: bh };
-        let btn_fwd = RectF { x: cx + 40.0, y: by, w: bw, h: bh };
-        let btn_up = RectF { x: cx + 72.0, y: by, w: bw, h: bh };
+        let bh = 32.0;
+        let bw = 32.0;
+        let btn_back = RectF { x: cx + 10.0, y: by, w: bw, h: bh };
+        let btn_fwd = RectF { x: cx + 44.0, y: by, w: bw, h: bh };
+        let btn_up = RectF { x: cx + 78.0, y: by, w: bw, h: bh };
 
-        let right_edge = cx + cw - 8.0;
+        let right_edge = cx + cw - 10.0;
         let btn_view = RectF { x: right_edge - bw, y: by, w: bw, h: bh };
-        let btn_info = RectF { x: btn_view.x - 34.0, y: by, w: bw, h: bh };
-        let btn_split = RectF { x: btn_info.x - 34.0, y: by, w: bw, h: bh };
-        let btn_term = RectF { x: btn_split.x - 34.0, y: by, w: bw, h: bh };
-        let btn_filter = RectF { x: btn_term.x - 34.0, y: by, w: bw, h: bh };
+        let btn_info = RectF { x: btn_view.x - 36.0, y: by, w: bw, h: bh };
+        let btn_split = RectF { x: btn_info.x - 36.0, y: by, w: bw, h: bh };
+        let btn_term = RectF { x: btn_split.x - 36.0, y: by, w: bw, h: bh };
+        let btn_filter = RectF { x: btn_term.x - 36.0, y: by, w: bw, h: bh };
 
-        let path_x = btn_up.x + bw + 10.0;
-        let path_w = (btn_filter.x - 10.0 - path_x).max(80.0);
+        let path_x = btn_up.x + bw + 12.0;
+        let path_w = (btn_filter.x - 12.0 - path_x).max(100.0);
         let path_rect = RectF { x: path_x, y: by, w: path_w, h: bh };
 
-        let btn_new_tab = RectF { x: sw - 36.0, y: by, w: 28.0, h: bh };
+        let btn_new_tab = RectF { x: sw - 40.0, y: by, w: bw, h: bh };
 
         Layout {
             sidebar_rect,
@@ -620,11 +661,11 @@ impl AppState {
         }
     }
 
-    pub fn show_context_menu(&mut self, x: i32, y: i32) {
+    pub fn show_context_menu(&mut self, x_phys: i32, y_phys: i32) {
         let Some(entry) = self.tab().active().selected_entry().cloned() else {
             return;
         };
-        let mut pt = POINT { x, y };
+        let mut pt = POINT { x: x_phys, y: y_phys };
         let cmd = unsafe {
             let _ = ClientToScreen(self.hwnd, &mut pt);
             let Ok(hmenu) = CreatePopupMenu() else {
