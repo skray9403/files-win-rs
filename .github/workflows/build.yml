@@ -1,0 +1,45 @@
+name: Build Windows Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Release Binary
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Report Binary Size
+        shell: pwsh
+        run: |
+          $exe = Get-Item "target/x86_64-pc-windows-msvc/release/files-win-rs.exe"
+          $mb = [math]::Round($exe.Length / 1MB, 2)
+          Write-Host "Built $($exe.Name): $mb MB ($($exe.Length) bytes)"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: files-win-rs-x86_64-windows
+          path: target/x86_64-pc-windows-msvc/release/files-win-rs.exe
+
+      - name: Create GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/x86_64-pc-windows-msvc/release/files-win-rs.exe
