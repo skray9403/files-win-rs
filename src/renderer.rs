@@ -166,6 +166,9 @@ enum VecIcon {
     Pin,
     Drive,
     Chevron,
+    WinMin,
+    WinMax,
+    WinClose,
 }
 
 #[derive(Clone, Copy)]
@@ -494,7 +497,7 @@ impl D2DRenderer {
                     self.draw_vec_icon(VecIcon::Chevron, cx + 5.0, pr.y + pr.h * 0.5, t.dim);
                     cx += 13.0;
                 }
-                let seg_w = ((label.chars().count() as f32 * 7.5) + 16.0).clamp(32.0, 180.0);
+                let seg_w = ((label.chars().count() as f32 * 8.8) + 22.0).clamp(36.0, 210.0);
                 if cx + seg_w > max_x {
                     break;
                 }
@@ -531,6 +534,15 @@ impl D2DRenderer {
             my,
             t,
         );
+
+        // Subtle separator before merged Libadwaita window controls
+        self.fill_rect(
+            RectF { x: layout.btn_min.x - 9.0, y: 12.0, w: 1.0, h: 22.0 },
+            t.border,
+        );
+        self.draw_win_button(layout.btn_min, VecIcon::WinMin, false, mx, my, t);
+        self.draw_win_button(layout.btn_max, VecIcon::WinMax, false, mx, my, t);
+        self.draw_win_button(layout.btn_close, VecIcon::WinClose, true, mx, my, t);
     }
 
     fn draw_tabbar(&self, app: &AppState, layout: &Layout, t: &Theme) {
@@ -712,6 +724,16 @@ impl D2DRenderer {
         let count = ((visible_h / ROW_H).ceil() as usize) + 2;
         let end = (first + count).min(pane.filtered.len());
 
+        let rows_clip = D2D_RECT_F {
+            left: rect.x,
+            top: list_top,
+            right: rect.x + rect.w,
+            bottom: rect.y + rect.h,
+        };
+        unsafe {
+            self.rt.PushAxisAlignedClip(&rows_clip, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+
         for f_idx in first..end {
             let entry = &pane.entries[pane.filtered[f_idx]];
             let ry = list_top + f_idx as f32 * ROW_H - pane.scroll_y;
@@ -757,6 +779,10 @@ impl D2DRenderer {
                 let dir_sz = if entry.is_dir { dir_sizes.get(&entry.path).copied() } else { None };
                 self.draw_text(&entry.formatted_size(dir_sz), RectF { x, y: ry, w, h: ROW_H }, &self.font_small, t.text, Align::Right);
             }
+        }
+
+        unsafe {
+            self.rt.PopAxisAlignedClip();
         }
     }
 
@@ -974,6 +1000,24 @@ impl D2DRenderer {
         self.draw_text(&msg, RectF { x: rect.x + 14.0, y: rect.y, w: rect.w - 28.0, h: rect.h }, &self.font_small, t.dim, Align::Left);
     }
 
+    fn draw_win_button(&self, rect: RectF, icon: VecIcon, is_close: bool, mx: f32, my: f32, t: &Theme) {
+        let hov = rect.contains(mx, my);
+        let bg = if hov && is_close {
+            rgb(0xe0, 0x1b, 0x24)
+        } else if hov {
+            t.hover_strong
+        } else {
+            t.pill_bg
+        };
+        let fg = if hov && is_close {
+            rgb(0xff, 0xff, 0xff)
+        } else {
+            t.text
+        };
+        self.fill_round(rect, rect.w * 0.5, bg);
+        self.draw_vec_icon(icon, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, fg);
+    }
+
     fn draw_vec_button(&self, rect: RectF, icon: VecIcon, active: bool, mx: f32, my: f32, t: &Theme) {
         if active {
             self.fill_round(rect, 7.0, t.accent_pill);
@@ -1101,6 +1145,16 @@ impl D2DRenderer {
                 self.stroke_round(RectF { x: cx - 6.0, y: cy - 4.0, w: 12.0, h: 8.0 }, 2.0, color);
                 self.line(cx - 6.0, cy + 1.0, cx + 6.0, cy + 1.0, color, 1.1);
                 self.fill_rect(RectF { x: cx + 2.2, y: cy + 2.0, w: 2.0, h: 1.4 }, color);
+            }
+            VecIcon::WinMin => {
+                self.line(cx - 4.5, cy, cx + 4.5, cy, color, 1.4);
+            }
+            VecIcon::WinMax => {
+                self.stroke_round(RectF { x: cx - 4.2, y: cy - 4.2, w: 8.4, h: 8.4 }, 1.2, color);
+            }
+            VecIcon::WinClose => {
+                self.line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, color, 1.5);
+                self.line(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, color, 1.5);
             }
         }
     }

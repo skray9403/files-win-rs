@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -95,6 +96,7 @@ pub struct PaneState {
     pub selected_set: HashSet<usize>,  // multi-selection indices in `filtered`
     pub scroll_y: f32,
     pub scroll_target_y: f32,
+    pub scroll_tau: f32,
     pub back: Vec<PathBuf>,
     pub forward: Vec<PathBuf>,
     pub auto_list: bool,
@@ -111,6 +113,7 @@ impl PaneState {
             selected_set: HashSet::new(),
             scroll_y: 0.0,
             scroll_target_y: 0.0,
+            scroll_tau: 0.085,
             back: Vec::new(),
             forward: Vec::new(),
             auto_list: false,
@@ -322,11 +325,12 @@ impl PaneState {
 
     pub fn step_scroll(&mut self, dt_secs: f32) -> bool {
         let diff = self.scroll_target_y - self.scroll_y;
-        if diff.abs() < 0.35 {
+        if diff.abs() < 0.25 {
             self.scroll_y = self.scroll_target_y;
             return false;
         }
-        let alpha = 1.0 - (-dt_secs / 0.055).exp();
+        let tau = self.scroll_tau.max(0.012);
+        let alpha = 1.0 - (-dt_secs / tau).exp();
         self.scroll_y += diff * alpha;
         true
     }
@@ -418,6 +422,9 @@ pub struct Layout {
     pub btn_theme: RectF,
     pub btn_view: RectF,
     pub btn_new_tab: RectF,
+    pub btn_min: RectF,
+    pub btn_max: RectF,
+    pub btn_close: RectF,
 }
 
 pub struct AppState {
@@ -458,7 +465,8 @@ pub struct AppState {
     pub last_click_time: u64,
     pub last_click_idx: Option<(bool, usize)>,
     pub animations_enabled: bool,
-    pub last_anim_tick_ms: u64,
+    pub last_anim_instant: Option<Instant>,
+    pub is_animating: bool,
 }
 
 impl AppState {
@@ -506,7 +514,8 @@ impl AppState {
             last_click_time: 0,
             last_click_idx: None,
             animations_enabled,
-            last_anim_tick_ms: 0,
+            last_anim_instant: None,
+            is_animating: false,
         };
         s.apply_window_titlebar_theme();
         s.spawn_dir_size_scan();
@@ -667,7 +676,13 @@ impl AppState {
         let btn_up = RectF { x: cx + 78.0, y: by, w: bw, h: bh };
 
         let right_edge = cx + cw - 10.0;
-        let btn_view = RectF { x: right_edge - bw, y: by, w: bw, h: bh };
+        let wbw = 28.0;
+        let wby = 9.0;
+        let btn_close = RectF { x: right_edge - wbw, y: wby, w: wbw, h: wbw };
+        let btn_max = RectF { x: btn_close.x - 34.0, y: wby, w: wbw, h: wbw };
+        let btn_min = RectF { x: btn_max.x - 34.0, y: wby, w: wbw, h: wbw };
+
+        let btn_view = RectF { x: btn_min.x - 42.0, y: by, w: bw, h: bh };
         let btn_theme = RectF { x: btn_view.x - 36.0, y: by, w: bw, h: bh };
         let btn_info = RectF { x: btn_theme.x - 36.0, y: by, w: bw, h: bh };
         let btn_split = RectF { x: btn_info.x - 36.0, y: by, w: bw, h: bh };
@@ -702,6 +717,9 @@ impl AppState {
             btn_theme,
             btn_view,
             btn_new_tab,
+            btn_min,
+            btn_max,
+            btn_close,
         }
     }
 

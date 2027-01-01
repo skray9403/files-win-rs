@@ -1,8 +1,8 @@
 [package]
 name = "files-win-rs"
-version = "0.2.0"
+version = "0.6.0"
 edition = "2021"
-description = "Zero-overhead native Rust Windows 11 file manager (Win32 + DWM + Direct2D + DirectWrite + ConPTY) with GNOME 48 Libadwaita Dark aesthetics, Dolphin drawers, and macOS-compact density"
+description = "Zero-overhead native Rust Windows 11 file manager (Win32 + DWM + Direct2D + DirectWrite + ConPTY) with GNOME 48 Libadwaita Light/Dark CSD aesthetics, Dolphin drawers, and macOS-compact density"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -30,6 +30,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Pipes",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
