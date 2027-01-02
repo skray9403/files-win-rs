@@ -229,7 +229,7 @@ fn build_ui(app: &adw::Application) {
         .build();
     let path_entry = gtk4::Entry::builder()
         .hexpand(true)
-        .placeholder_text("Enter path…")
+        .placeholder_text("Enter pathâ€¦")
         .build();
     path_stack.add_named(&crumb_scroll, Some("crumbs"));
     path_stack.add_named(&path_entry, Some("entry"));
@@ -326,7 +326,7 @@ fn build_ui(app: &adw::Application) {
 
     // Quick Filter Bar
     let filter_entry = gtk4::SearchEntry::builder()
-        .placeholder_text("Filter items (or tag:red, tag:blue…) — Esc to close")
+        .placeholder_text("Filter items (or tag:red, tag:blueâ€¦) â€” Esc to close")
         .hexpand(true)
         .build();
     let filter_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -977,7 +977,7 @@ fn handle_ui_event(ctrl: &Rc<RefCell<AppController>>, ev: UiEvent) {
                     };
                     b.transfer_bar.set_fraction(frac);
                     b.transfer_label.set_text(&format!(
-                        "{verb} ({}/{}) — {} ({}/{})",
+                        "{verb} ({}/{}) â€” {} ({}/{})",
                         p.done_files,
                         p.total_files,
                         p.current_name,
@@ -988,7 +988,7 @@ fn handle_ui_event(ctrl: &Rc<RefCell<AppController>>, ev: UiEvent) {
                         .set_label(if p.paused { "Resume" } else { "Pause" });
                     if let Some(cname) = p.conflict_name.as_ref() {
                         b.conflict_label
-                            .set_text(&format!("“{cname}” already exists:"));
+                            .set_text(&format!("â€œ{cname}â€ already exists:"));
                         b.conflict_box.set_visible(true);
                     } else {
                         b.conflict_box.set_visible(false);
@@ -1559,7 +1559,7 @@ fn trigger_sha_for_selected(ctrl: &Rc<RefCell<AppController>>) {
     let tx = {
         let b = ctrl.borrow();
         b.info_sha_btn.set_sensitive(false);
-        b.info_sha_btn.set_label("Hashing…");
+        b.info_sha_btn.set_label("Hashingâ€¦");
         b.ui_tx.clone()
     };
     let path = d.path;
@@ -1613,63 +1613,49 @@ fn show_pane_context_menu(
         pop_box.append(&btn);
     };
 
-    {
-        let p = first_data.path.clone();
+    if let Some(ref fd) = first_data {
+        let p = fd.path.clone();
         add_item("Open", Box::new(move || fs_win::open_default(&p)));
-    }
-    {
         let c = ctrl.clone();
         add_item("Quick Look (Space)", Box::new(move || open_quicklook(&c)));
-    }
-    if let Some(odir) = other_dir {
-        let ops = ctrl.borrow().file_ops.clone();
-        let ps = paths.clone();
-        let d = odir.clone();
-        add_item(
-            "Copy to Other Pane",
-            Box::new(move || ops.enqueue(ps.clone(), d.clone(), false)),
-        );
-        let ops2 = ctrl.borrow().file_ops.clone();
-        let ps2 = paths.clone();
-        add_item(
-            "Move to Other Pane",
-            Box::new(move || ops2.enqueue(ps2.clone(), odir.clone(), true)),
-        );
-    }
-    {
+        if let Some(odir) = other_dir {
+            let ops = ctrl.borrow().file_ops.clone();
+            let ps = paths.clone();
+            let d = odir.clone();
+            add_item(
+                "Copy to Other Pane",
+                Box::new(move || ops.enqueue(ps.clone(), d.clone(), false)),
+            );
+            let ops2 = ctrl.borrow().file_ops.clone();
+            let ps2 = paths.clone();
+            add_item(
+                "Move to Other Pane",
+                Box::new(move || ops2.enqueue(ps2.clone(), odir.clone(), true)),
+            );
+        }
         let c = ctrl.clone();
         add_item("Copy (Ctrl+C)", Box::new(move || copy_or_cut_selected(&c, false)));
-    }
-    {
         let c = ctrl.clone();
         add_item("Cut (Ctrl+X)", Box::new(move || copy_or_cut_selected(&c, true)));
-    }
-    {
         let c = ctrl.clone();
-        add_item("Paste (Ctrl+V)", Box::new(move || paste_from_clipboard(&c)));
-    }
-    {
+        add_item("Batch Regex Rename... (Ctrl+R)", Box::new(move || open_batch_rename(&c)));
+        if archive::is_archive(&fd.path) {
+            let c = ctrl.clone();
+            let ap = fd.path.clone();
+            let dest = pane.dir();
+            add_item(
+                "Extract Archive Here",
+                Box::new(move || match archive::extract_entire_archive(&ap, &dest) {
+                    Ok(out) => {
+                        show_toast(&c, &format!("Extracted to {}", out.display()));
+                        reload_active(&c);
+                    }
+                    Err(e) => show_toast(&c, &format!("Extract failed: {e}")),
+                }),
+            );
+        }
         let c = ctrl.clone();
-        add_item("Batch Regex Rename… (Ctrl+R)", Box::new(move || open_batch_rename(&c)));
-    }
-    if archive::is_archive(&first_data.path) {
-        let c = ctrl.clone();
-        let ap = first_data.path.clone();
-        let dest = pane.dir();
-        add_item(
-            "Extract Archive Here",
-            Box::new(move || match archive::extract_entire_archive(&ap, &dest) {
-                Ok(out) => {
-                    show_toast(&c, &format!("Extracted to {}", out.display()));
-                    reload_active(&c);
-                }
-                Err(e) => show_toast(&c, &format!("Extract failed: {e}")),
-            }),
-        );
-    }
-    {
-        let c = ctrl.clone();
-        let target = first_data.path.to_string_lossy().into_owned();
+        let target = fd.path.to_string_lossy().into_owned();
         add_item(
             "Pin / Unpin in Sidebar",
             Box::new(move || {
@@ -1680,52 +1666,60 @@ fn show_pane_context_menu(
         );
     }
 
-    // Color tag row
-    let tag_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    tag_row.set_margin_top(4);
-    tag_row.set_margin_bottom(4);
-    tag_row.set_halign(gtk4::Align::Center);
-    for (tid, tip) in [
-        (1u8, "Red Tag (Alt+1)"),
-        (2, "Orange Tag (Alt+2)"),
-        (3, "Yellow Tag (Alt+3)"),
-        (4, "Green Tag (Alt+4)"),
-        (5, "Blue Tag (Alt+5)"),
-        (6, "Purple Tag (Alt+6)"),
-    ] {
-        let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        dot.add_css_class("tag-dot");
-        dot.add_css_class(&format!("tag-{tid}"));
-        let tb = gtk4::Button::builder()
-            .child(&dot)
-            .tooltip_text(tip)
+    {
+        let c = ctrl.clone();
+        add_item("Paste (Ctrl+V)", Box::new(move || paste_from_clipboard(&c)));
+    }
+    {
+        let c = ctrl.clone();
+        add_item("Refresh (F5)", Box::new(move || reload_active(&c)));
+    }
+
+    if first_data.is_some() {
+        let tag_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        tag_row.set_margin_top(4);
+        tag_row.set_margin_bottom(4);
+        tag_row.set_halign(gtk4::Align::Center);
+        for (tid, tip) in [
+            (1u8, "Red Tag (Alt+1)"),
+            (2, "Orange Tag (Alt+2)"),
+            (3, "Yellow Tag (Alt+3)"),
+            (4, "Green Tag (Alt+4)"),
+            (5, "Blue Tag (Alt+5)"),
+            (6, "Purple Tag (Alt+6)"),
+        ] {
+            let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            dot.add_css_class("tag-dot");
+            dot.add_css_class(&format!("tag-{tid}"));
+            let tb = gtk4::Button::builder()
+                .child(&dot)
+                .tooltip_text(tip)
+                .css_classes(["flat", "circular"])
+                .build();
+            let c = ctrl.clone();
+            let pop = popover.clone();
+            tb.connect_clicked(move |_| {
+                pop.popdown();
+                apply_tag_to_selected(&c, Some(tid));
+            });
+            tag_row.append(&tb);
+        }
+        let clr = gtk4::Button::builder()
+            .label("x")
+            .tooltip_text("Clear Tag (Alt+0)")
             .css_classes(["flat", "circular"])
             .build();
-        let c = ctrl.clone();
-        let pop = popover.clone();
-        tb.connect_clicked(move |_| {
-            pop.popdown();
-            apply_tag_to_selected(&c, Some(tid));
-        });
-        tag_row.append(&tb);
-    }
-    let clr = gtk4::Button::builder()
-        .label("×")
-        .tooltip_text("Clear Tag (Alt+0)")
-        .css_classes(["flat", "circular"])
-        .build();
-    {
-        let c = ctrl.clone();
-        let pop = popover.clone();
-        clr.connect_clicked(move |_| {
-            pop.popdown();
-            apply_tag_to_selected(&c, None);
-        });
-    }
-    tag_row.append(&clr);
-    pop_box.append(&tag_row);
+        {
+            let c = ctrl.clone();
+            let pop = popover.clone();
+            clr.connect_clicked(move |_| {
+                pop.popdown();
+                apply_tag_to_selected(&c, None);
+            });
+        }
+        tag_row.append(&clr);
+        pop_box.append(&tag_row);
 
-    {
         let c = ctrl.clone();
         let ps = paths.clone();
         add_item(
@@ -1742,10 +1736,14 @@ fn show_pane_context_menu(
             }),
         );
     }
+
     {
-        let p = first_data.path.clone();
+        let p = first_data
+            .as_ref()
+            .map(|d| d.path.clone())
+            .unwrap_or_else(|| pane.dir());
         add_item(
-            "Windows Explorer Menu… (Shift+RClick)",
+            "Windows Explorer Menu... (Shift+RClick)",
             Box::new(move || {
                 shell_ext::show_windows_shell_context_menu_at_cursor(&p);
             }),
@@ -1889,12 +1887,12 @@ fn sync_status(ctrl: &Rc<RefCell<AppController>>) {
     let sel = pane.selected_objects().len();
     let auto_list = pane.model.borrow().auto_list;
     let mut text = if sel > 1 {
-        format!("{total} items  •  {sel} selected")
+        format!("{total} items  â€¢  {sel} selected")
     } else {
         format!("{total} items")
     };
     if auto_list {
-        text.push_str("  •  Auto List");
+        text.push_str("  â€¢  Auto List");
     }
     ctrl.borrow().status_label.set_text(&text);
 }
