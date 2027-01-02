@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ViewMode {
@@ -27,6 +28,8 @@ pub struct AppSettings {
     pub sort_ascending: bool,
     pub auto_list_threshold: usize,
     pub pinned: Vec<String>,
+    /// Color tags keyed by lowercase full path: 1=Red, 2=Orange, 3=Yellow, 4=Green, 5=Blue, 6=Purple
+    pub tags: HashMap<String, u8>,
 }
 
 impl Default for AppSettings {
@@ -41,6 +44,7 @@ impl Default for AppSettings {
             sort_ascending: true,
             auto_list_threshold: 300,
             pinned: Vec::new(),
+            tags: HashMap::new(),
         }
     }
 }
@@ -81,7 +85,11 @@ impl AppSettings {
     }
 
     pub fn toggle_pin(&mut self, target: &str) -> bool {
-        if let Some(pos) = self.pinned.iter().position(|p| p.eq_ignore_ascii_case(target)) {
+        if let Some(pos) = self
+            .pinned
+            .iter()
+            .position(|p| p.eq_ignore_ascii_case(target))
+        {
             self.pinned.remove(pos);
             self.save();
             false
@@ -90,5 +98,35 @@ impl AppSettings {
             self.save();
             true
         }
+    }
+
+    pub fn get_tag(&self, path: &Path) -> Option<u8> {
+        let key = path.to_string_lossy().to_lowercase();
+        self.tags.get(&key).copied().filter(|&v| (1..=6).contains(&v))
+    }
+
+    pub fn set_tag(&mut self, path: &Path, tag: Option<u8>) {
+        let key = path.to_string_lossy().to_lowercase();
+        match tag.filter(|&v| (1..=6).contains(&v)) {
+            Some(v) => {
+                self.tags.insert(key, v);
+            }
+            None => {
+                self.tags.remove(&key);
+            }
+        }
+        self.save();
+    }
+}
+
+pub fn tag_name_to_id(name: &str) -> Option<u8> {
+    match name.to_ascii_lowercase().as_str() {
+        "red" | "1" => Some(1),
+        "orange" | "2" => Some(2),
+        "yellow" | "3" => Some(3),
+        "green" | "4" => Some(4),
+        "blue" | "5" => Some(5),
+        "purple" | "violet" | "6" => Some(6),
+        _ => None,
     }
 }

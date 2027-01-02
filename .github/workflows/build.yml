@@ -1,4 +1,4 @@
-name: Build Windows Release
+name: Build Windows GTK4 Release
 
 on:
   push:
@@ -8,38 +8,99 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-windows:
+  build-windows-gtk4:
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Rust (MSVC)
+      - name: Setup MSYS2 UCRT64 + GTK 4 & Libadwaita
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-libadwaita
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-hicolor-icon-theme
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-ntldd
+
+      - name: Setup Rust (GNU target for MSYS2 UCRT64)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-gnu
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
       - name: Build Release Binary
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: |
+          export PATH="/ucrt64/bin:$HOME/.cargo/bin:$PATH"
+          export PKG_CONFIG_PATH="/ucrt64/lib/pkgconfig"
+          cargo build --release --target x86_64-pc-windows-gnu
 
-      - name: Report Binary Size
+      - name: Bundle Portable GTK 4 + Libadwaita Distribution
+        run: |
+          set -e
+          DIST="dist/files-win-rs"
+          rm -rf dist
+          mkdir -p "$DIST" "$DIST/share/glib-2.0/schemas" "$DIST/share/icons" "$DIST/lib/gdk-pixbuf-2.0/2.10.0/loaders" "$DIST/etc/fonts"
+
+          EXE="target/x86_64-pc-windows-gnu/release/files-win-rs.exe"
+          cp "$EXE" "$DIST/files-win-rs.exe"
+
+          # Collect all transitive UCRT64 DLL dependencies
+          ntldd -R "$DIST/files-win-rs.exe" | grep -i '/ucrt64/bin/' | awk '{print $3}' | sort -u | while read -r dll; do
+            cp -u "$dll" "$DIST/"
+          done
+
+          # SVG pixbuf loader + librsvg + GLib helpers
+          for extra in librsvg-2-2.dll libxml2-2.dll libxml2-16.dll libwebp-7.dll libsharpyuv-0.dll gspawn-win64-helper.exe gspawn-win64-helper-console.exe gdbus.exe; do
+            if [ -f "/ucrt64/bin/$extra" ]; then
+              cp -u "/ucrt64/bin/$extra" "$DIST/"
+            fi
+          done
+          cp -r /ucrt64/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll "$DIST/lib/gdk-pixbuf-2.0/2.10.0/loaders/" || true
+          for loader in "$DIST"/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll; do
+            ntldd -R "$loader" | grep -i '/ucrt64/bin/' | awk '{print $3}' | sort -u | while read -r dll; do
+              cp -u "$dll" "$DIST/"
+            done
+          done
+          gdk-pixbuf-query-loaders > "$DIST/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+          sed -i 's|C:/msys64/ucrt64/||g; s|C:\\\\msys64\\\\ucrt64\\\\||g' "$DIST/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+
+          # GLib schemas, Adwaita + Hicolor icons, Fontconfig
+          cp /ucrt64/share/glib-2.0/schemas/*.xml "$DIST/share/glib-2.0/schemas/" || true
+          glib-compile-schemas "$DIST/share/glib-2.0/schemas/"
+          cp -r /ucrt64/share/icons/Adwaita "$DIST/share/icons/"
+          cp -r /ucrt64/share/icons/hicolor "$DIST/share/icons/"
+          cp -r /ucrt64/etc/fonts/* "$DIST/etc/fonts/"
+
+          du -sh "$DIST"
+          ls -1 "$DIST"/*.dll | wc -l
+
+      - name: Zip Portable Bundle
         shell: pwsh
         run: |
-          $exe = Get-Item "target/x86_64-pc-windows-msvc/release/files-win-rs.exe"
-          $mb = [math]::Round($exe.Length / 1MB, 2)
-          Write-Host "Built $($exe.Name): $mb MB ($($exe.Length) bytes)"
+          Compress-Archive -Path "dist/files-win-rs" -DestinationPath "dist/files-win-rs-gtk4-windows-x86_64.zip" -Force
+          $z = Get-Item "dist/files-win-rs-gtk4-windows-x86_64.zip"
+          Write-Host "Bundle ZIP: $([math]::Round($z.Length / 1MB, 2)) MB"
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: files-win-rs-x86_64-windows
-          path: target/x86_64-pc-windows-msvc/release/files-win-rs.exe
+          name: files-win-rs-gtk4-windows-x86_64
+          path: dist/files-win-rs-gtk4-windows-x86_64.zip
 
       - name: Create GitHub Release (on tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: target/x86_64-pc-windows-msvc/release/files-win-rs.exe
+          files: dist/files-win-rs-gtk4-windows-x86_64.zip

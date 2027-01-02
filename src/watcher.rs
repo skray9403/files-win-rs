@@ -1,3 +1,4 @@
+use crate::events::UiEvent;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -6,16 +7,13 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
     FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
     FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::CancelIoEx;
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-
-pub const WM_APP_FS_CHANGED: u32 = WM_APP + 5;
 
 /// Zero-idle-CPU live Windows directory watcher backed by `ReadDirectoryChangesW`
 /// with a 200ms storm debounce window.
@@ -26,7 +24,7 @@ pub struct DirWatcher {
 }
 
 impl DirWatcher {
-    pub fn watch(dir: &Path, notify_hwnd: HWND) -> Option<Self> {
+    pub fn watch(dir: &Path, tx: async_channel::Sender<UiEvent>) -> Option<Self> {
         let wide: Vec<u16> = OsStr::new(dir)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -52,11 +50,10 @@ impl DirWatcher {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         let handle_raw = handle.0 as usize;
-        let hwnd_raw = notify_hwnd.0 as usize;
+        let dir_bg = dir.to_path_buf();
 
         thread::spawn(move || {
             let h = HANDLE(handle_raw as *mut _);
-            let hwnd = HWND(hwnd_raw as *mut _);
             let mut buf = vec![0u8; 32 * 1024];
             let mut last_post = Instant::now() - Duration::from_secs(1);
 
@@ -82,13 +79,10 @@ impl DirWatcher {
                 if ok.is_err() || stop_bg.load(Ordering::Relaxed) {
                     break;
                 }
-                // Debounce bursts (e.g. 600-event FS storm) to at most 1 reload per 200ms
                 let now = Instant::now();
                 if now.duration_since(last_post) >= Duration::from_millis(200) {
                     last_post = now;
-                    unsafe {
-                        let _ = PostMessageW(hwnd, WM_APP_FS_CHANGED, WPARAM(0), LPARAM(0));
-                    }
+                    let _ = tx.send_blocking(UiEvent::FsChanged(dir_bg.clone()));
                 }
             }
         });

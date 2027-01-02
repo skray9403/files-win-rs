@@ -1,10 +1,11 @@
+use crate::events::UiEvent;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows::Win32::System::Console::{
     ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
@@ -15,10 +16,6 @@ use windows::Win32::System::Threading::{
     UpdateProcThreadAttribute, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-
-pub const WM_APP_TERM_DIRTY: u32 = WM_APP + 1;
-pub const WM_APP_TERM_EXITED: u32 = WM_APP + 2;
 
 pub struct ConPtyTerminal {
     pub parser: Arc<Mutex<vt100::Parser>>,
@@ -33,7 +30,12 @@ pub struct ConPtyTerminal {
 }
 
 impl ConPtyTerminal {
-    pub fn spawn(cwd: &Path, cols: u16, rows: u16, notify_hwnd: HWND) -> Result<Self, String> {
+    pub fn spawn(
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+        tx: async_channel::Sender<UiEvent>,
+    ) -> Result<Self, String> {
         let mut in_read = HANDLE::default();
         let mut in_write = HANDLE::default();
         let mut out_read = HANDLE::default();
@@ -147,20 +149,16 @@ impl ConPtyTerminal {
         let parser_bg = parser.clone();
         let cd_bg = pending_cd.clone();
         let read_handle_raw = out_read.0 as usize;
-        let hwnd_raw = notify_hwnd.0 as usize;
 
         thread::spawn(move || {
             let handle = HANDLE(read_handle_raw as *mut _);
-            let hwnd = HWND(hwnd_raw as *mut _);
             let mut buf = [0u8; 4096];
             let mut osc_carry = Vec::new();
             loop {
                 let mut read = 0u32;
                 let ok = unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read), None) };
                 if ok.is_err() || read == 0 {
-                    unsafe {
-                        let _ = PostMessageW(hwnd, WM_APP_TERM_EXITED, WPARAM(0), LPARAM(0));
-                    }
+                    let _ = tx.send_blocking(UiEvent::TermExited);
                     break;
                 }
                 let chunk = &buf[..read as usize];
@@ -172,9 +170,7 @@ impl ConPtyTerminal {
                 if let Ok(mut p) = parser_bg.lock() {
                     p.process(chunk);
                 }
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_APP_TERM_DIRTY, WPARAM(0), LPARAM(0));
-                }
+                let _ = tx.send_blocking(UiEvent::TermDirty);
             }
         });
 
@@ -229,6 +225,35 @@ impl ConPtyTerminal {
         if let Ok(mut p) = self.parser.lock() {
             p.set_size(rows, cols);
         }
+    }
+
+    pub fn snapshot_text(&self) -> String {
+        let Ok(p) = self.parser.lock() else {
+            return String::new();
+        };
+        let screen = p.screen();
+        let (rows, cols) = screen.size();
+        let mut out = String::with_capacity((rows as usize) * (cols as usize + 1));
+        for r in 0..rows {
+            let mut line = String::with_capacity(cols as usize);
+            for c in 0..cols {
+                if let Some(cell) = screen.cell(r, c) {
+                    let s = cell.contents();
+                    if s.is_empty() {
+                        line.push(' ');
+                    } else {
+                        line.push_str(&s);
+                    }
+                } else {
+                    line.push(' ');
+                }
+            }
+            out.push_str(line.trim_end());
+            if r + 1 < rows {
+                out.push('\n');
+            }
+        }
+        out
     }
 }
 

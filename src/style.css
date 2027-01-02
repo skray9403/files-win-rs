@@ -1,0 +1,108 @@
+/* Authentic GNOME 48+ Libadwaita accents + OneCommander-style compact info pills */
+
+.sidebar-heading {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  opacity: 0.62;
+  margin-top: 10px;
+  margin-bottom: 2px;
+  margin-left: 12px;
+}
+
+.files-columnview row {
+  min-height: 28px;
+}
+
+.files-columnview cell {
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.folder-icon {
+  color: #3584e4;
+}
+
+.mono-dim {
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 11.5px;
+  opacity: 0.72;
+}
+
+.age-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 5px;
+  min-width: 44px;
+}
+
+.age-0 { background-color: #99e9b2; color: #144224; }
+.age-1 { background-color: #a3edd8; color: #124236; }
+.age-2 { background-color: #8ee3ed; color: #123b44; }
+.age-3 { background-color: #fadf99; color: #4a340a; }
+.age-4 { background-color: #e2e3e8; color: #484852; }
+
+.dark-theme .age-0 { background-color: #1f4d32; color: #9df0b8; }
+.dark-theme .age-1 { background-color: #1d4c44; color: #99f0df; }
+.dark-theme .age-2 { background-color: #1d4e59; color: #8ee5f2; }
+.dark-theme .age-3 { background-color: #54421b; color: #fcd988; }
+.dark-theme .age-4 { background-color: #32323a; color: #b8b8c2; }
+
+.tag-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 99px;
+}
+.tag-1 { background-color: #e01b24; }
+.tag-2 { background-color: #ff7800; }
+.tag-3 { background-color: #f6d32d; }
+.tag-4 { background-color: #33d17a; }
+.tag-5 { background-color: #3584e4; }
+.tag-6 { background-color: #9141ac; }
+
+.terminal-view {
+  background-color: #16161a;
+  color: #f2f2f5;
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 12px;
+  padding: 6px 10px;
+}
+
+.terminal-view text {
+  background-color: #16161a;
+  color: #f2f2f5;
+}
+
+.code-preview {
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 12px;
+  padding: 8px;
+}
+
+.status-bar {
+  padding: 3px 12px;
+  border-top: 1px solid alpha(currentColor, 0.12);
+  font-size: 11.5px;
+}
+
+.transfer-card {
+  padding: 8px 12px;
+  border-top: 1px solid alpha(currentColor, 0.12);
+  background-color: alpha(@accent_bg_color, 0.08);
+}
+
+.grid-tile {
+  padding: 8px;
+  border-radius: 10px;
+}
+
+.rename-changed {
+  color: #2ec27e;
+  font-weight: 600;
+}
+
+.rename-conflict {
+  color: #e01b24;
+  font-weight: 600;
+}
