@@ -1436,11 +1436,8 @@ fn open_quicklook(ctrl: &Rc<RefCell<AppController>>) {
     }
     let (win, cached, tx) = {
         let b = ctrl.borrow();
-        (
-            b.window.clone(),
-            b.thumb_cache.borrow().get(&d.path).cloned(),
-            b.ui_tx.clone(),
-        )
+        let cached = b.thumb_cache.borrow().get(&d.path).cloned();
+        (b.window.clone(), cached, b.ui_tx.clone())
     };
     let tx_sha = tx.clone();
     let pic = dialogs::show_quicklook_dialog(&win, d.path.clone(), cached, tx, move |path| {
@@ -1906,8 +1903,9 @@ fn refresh_info_panel(ctrl: &Rc<RefCell<AppController>>) {
     ));
     b.info_sha_label.set_text("");
     b.info_sha_btn.set_visible(!d.is_dir);
-    if let Some(tex) = b.thumb_cache.borrow().get(&d.path) {
-        b.info_pic.set_paintable(Some(tex));
+    let cached_tex = b.thumb_cache.borrow().get(&d.path).cloned();
+    if let Some(tex) = cached_tex {
+        b.info_pic.set_paintable(Some(&tex));
     } else {
         b.info_pic.set_paintable(gdk::Paintable::NONE);
         if !d.is_dir && thumbnails::is_thumb_candidate(&d.path) {

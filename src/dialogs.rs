@@ -286,7 +286,7 @@ pub fn show_batch_rename_dialog(
     }
     {
         let dlg = dialog.clone();
-        cancel_btn.connect_clicked(move |_| dlg.close());
+        cancel_btn.connect_clicked(move |_| { dlg.close(); });
     }
     {
         let state = state.clone();
