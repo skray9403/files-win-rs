@@ -1,5 +1,6 @@
 use crate::fs_win::{format_bytes, FileEntry};
 use gtk4::glib;
+use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -25,10 +26,14 @@ pub struct FileRowData {
 
 mod imp {
     use super::*;
+    use glib::Properties;
 
-    #[derive(Default)]
+    #[derive(Default, Properties)]
+    #[properties(wrapper_type = super::FileObject)]
     pub struct FileObject {
         pub data: RefCell<FileRowData>,
+        #[property(get, set)]
+        pub size_label: RefCell<String>,
     }
 
     #[glib::object_subclass]
@@ -37,6 +42,7 @@ mod imp {
         type Type = super::FileObject;
     }
 
+    #[glib::derived_properties]
     impl ObjectImpl for FileObject {}
 }
 
@@ -60,6 +66,7 @@ impl FileObject {
         } else {
             entry.size
         };
+        let size_str = entry.formatted_size(dir_size);
         let data = FileRowData {
             name: entry.name.clone(),
             name_lower: entry.name_lower.clone(),
@@ -70,7 +77,7 @@ impl FileObject {
             age_bucket,
             date_label,
             time_label,
-            size_label: entry.formatted_size(dir_size),
+            size_label: size_str.clone(),
             size_bytes,
             modified_ft: entry.modified_ft,
             icon_name,
@@ -78,6 +85,7 @@ impl FileObject {
             attributes_label: entry.attributes_label(),
         };
         *obj.imp().data.borrow_mut() = data;
+        obj.set_size_label(size_str);
         obj
     }
 
@@ -85,10 +93,15 @@ impl FileObject {
         self.imp().data.borrow().clone()
     }
 
+    /// Updates directory size in-place via GObject property notification—zero `items_changed`, zero scroll jump.
     pub fn set_dir_size(&self, bytes: u64) {
-        let mut d = self.imp().data.borrow_mut();
-        d.size_bytes = bytes;
-        d.size_label = format_bytes(bytes);
+        let formatted = format_bytes(bytes);
+        {
+            let mut d = self.imp().data.borrow_mut();
+            d.size_bytes = bytes;
+            d.size_label = formatted.clone();
+        }
+        self.set_size_label(formatted);
     }
 }
 

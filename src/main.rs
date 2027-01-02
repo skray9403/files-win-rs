@@ -109,7 +109,7 @@ fn configure_portable_gtk_env() {
         }
     }
     if std::env::var_os("GSK_RENDERER").is_none() {
-        std::env::set_var("GSK_RENDERER", "gl");
+        std::env::set_var("GSK_RENDERER", "ngl");
     }
 }
 
@@ -214,6 +214,8 @@ fn build_ui(app: &adw::Application) {
     // Center Path Bar (Breadcrumbs <-> Editable Entry)
     let path_stack = gtk4::Stack::new();
     path_stack.set_hexpand(true);
+    path_stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
+    path_stack.set_transition_duration(120);
     let crumb_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     crumb_box.add_css_class("linked");
     let crumb_scroll = gtk4::ScrolledWindow::builder()
@@ -314,6 +316,7 @@ fn build_ui(app: &adw::Application) {
 
     let info_revealer = gtk4::Revealer::builder()
         .transition_type(gtk4::RevealerTransitionType::SlideLeft)
+        .transition_duration(180)
         .reveal_child(false)
         .child(&info_box)
         .build();
@@ -331,6 +334,7 @@ fn build_ui(app: &adw::Application) {
     filter_bar.append(&filter_entry);
     let filter_revealer = gtk4::Revealer::builder()
         .transition_type(gtk4::RevealerTransitionType::SlideUp)
+        .transition_duration(180)
         .reveal_child(false)
         .child(&filter_bar)
         .build();
@@ -370,6 +374,7 @@ fn build_ui(app: &adw::Application) {
     transfer_box.append(&conflict_box);
     let transfer_revealer = gtk4::Revealer::builder()
         .transition_type(gtk4::RevealerTransitionType::SlideUp)
+        .transition_duration(180)
         .reveal_child(false)
         .child(&transfer_box)
         .build();
@@ -385,6 +390,7 @@ fn build_ui(app: &adw::Application) {
         .build();
     let term_revealer = gtk4::Revealer::builder()
         .transition_type(gtk4::RevealerTransitionType::SlideUp)
+        .transition_duration(180)
         .reveal_child(false)
         .child(&term_scroll)
         .build();

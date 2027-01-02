@@ -10,11 +10,19 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
+use libadwaita::prelude::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::thread;
+
+#[derive(Default)]
+struct SmoothScrollState {
+    target: f64,
+    active: bool,
+    last_frame_us: i64,
+}
 
 pub struct PaneModel {
     pub dir: PathBuf,
@@ -46,6 +54,8 @@ pub struct FilePane {
     pub model: Rc<RefCell<PaneModel>>,
     pub thumb_cache: Rc<RefCell<HashMap<PathBuf, gdk::MemoryTexture>>>,
     pub dir_sizes: Rc<RefCell<HashMap<PathBuf, u64>>>,
+    list_scroll_anim: Rc<RefCell<SmoothScrollState>>,
+    grid_scroll_anim: Rc<RefCell<SmoothScrollState>>,
 }
 
 impl FilePane {
@@ -86,15 +96,19 @@ impl FilePane {
         let list_scroll = gtk4::ScrolledWindow::builder()
             .hexpand(true)
             .vexpand(true)
+            .kinetic_scrolling(true)
             .child(&column_view)
             .build();
+        let list_scroll_anim = attach_smooth_wheel_scroll(&list_scroll);
 
         let grid_view = build_grid_view(&selection, thumb_cache.clone(), on_request_thumb);
         let grid_scroll = gtk4::ScrolledWindow::builder()
             .hexpand(true)
             .vexpand(true)
+            .kinetic_scrolling(true)
             .child(&grid_view)
             .build();
+        let grid_scroll_anim = attach_smooth_wheel_scroll(&grid_scroll);
 
         let status_action_btn = gtk4::Button::with_label("Go Up");
         status_action_btn.set_halign(gtk4::Align::Center);
@@ -109,6 +123,8 @@ impl FilePane {
         let stack = gtk4::Stack::new();
         stack.set_hexpand(true);
         stack.set_vexpand(true);
+        stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
+        stack.set_transition_duration(150);
         stack.add_named(&list_scroll, Some("list"));
         stack.add_named(&grid_scroll, Some("grid"));
         stack.add_named(&status_page, Some("status"));
@@ -168,6 +184,8 @@ impl FilePane {
             model,
             thumb_cache,
             dir_sizes,
+            list_scroll_anim,
+            grid_scroll_anim,
         }
     }
 
@@ -189,6 +207,25 @@ impl FilePane {
         m.archive.is_some() || m.dir.parent().is_some()
     }
 
+    fn reset_scroll_and_fade(&self) {
+        self.list_scroll_anim.borrow_mut().active = false;
+        self.grid_scroll_anim.borrow_mut().active = false;
+        self.list_scroll.vadjustment().set_value(0.0);
+        self.grid_scroll.vadjustment().set_value(0.0);
+
+        // Subtle GNOME Files-style crossfade on folder change (automatically skipped if animations disabled)
+        let target = adw::PropertyAnimationTarget::new(&self.stack, "opacity");
+        let anim = adw::TimedAnimation::builder()
+            .widget(&self.stack)
+            .value_from(0.35)
+            .value_to(1.0)
+            .duration(140)
+            .easing(adw::Easing::EaseOutCubic)
+            .target(&target)
+            .build();
+        anim.play();
+    }
+
     pub fn navigate(
         &self,
         new_dir: PathBuf,
@@ -207,6 +244,7 @@ impl FilePane {
             }
         }
         self.reload(settings, filter_query, ui_tx);
+        self.reset_scroll_and_fade();
     }
 
     pub fn enter_archive(
@@ -226,6 +264,7 @@ impl FilePane {
             m.watcher = None;
         }
         self.reload(settings, filter_query, ui_tx);
+        self.reset_scroll_and_fade();
     }
 
     pub fn go_back(
@@ -250,6 +289,7 @@ impl FilePane {
         };
         if changed {
             self.reload(settings, filter_query, ui_tx);
+            self.reset_scroll_and_fade();
         }
     }
 
@@ -273,6 +313,7 @@ impl FilePane {
         };
         if changed {
             self.reload(settings, filter_query, ui_tx);
+            self.reset_scroll_and_fade();
         }
     }
 
@@ -312,6 +353,7 @@ impl FilePane {
         };
         if changed {
             self.reload(settings, filter_query, ui_tx);
+            self.reset_scroll_and_fade();
         }
     }
 
@@ -392,7 +434,6 @@ impl FilePane {
 
         self.apply_filter(settings, filter_query);
 
-        // Background bounded folder size scan (same fast single-pass FindFirstFileExW)
         if !dirs_to_measure.is_empty() {
             let tx = ui_tx.clone();
             thread::spawn(move || {
@@ -400,7 +441,7 @@ impl FilePane {
                 for d in dirs_to_measure.into_iter().take(60) {
                     let sz = fs_win::folder_size_fast(&d, 4_000);
                     batch.push((d, sz));
-                    if batch.len() >= 10 {
+                    if batch.len() >= 15 {
                         let _ = tx.send_blocking(UiEvent::DirSizes(std::mem::take(&mut batch)));
                     }
                 }
@@ -487,6 +528,7 @@ impl FilePane {
         }
     }
 
+    /// Updates folder sizes strictly in-place via `FileObject::set_dir_size` (GObject property notify) — ZERO list-model invalidations and ZERO scroll jumps!
     pub fn update_dir_sizes(&self, batch: &[(PathBuf, u64)]) {
         if batch.is_empty() {
             return;
@@ -499,7 +541,6 @@ impl FilePane {
                 if d.is_dir {
                     if let Some(&sz) = map.get(&d.path) {
                         obj.set_dir_size(sz);
-                        self.store.items_changed(i, 1, 1);
                     }
                 }
             }
@@ -539,6 +580,89 @@ impl FilePane {
         }
         self.apply_filter(settings, filter_query);
     }
+}
+
+/// Frame-clock synced smooth wheel scrolling for Windows discrete mouse wheels.
+/// High-resolution Precision Touchpad gestures pass straight through to GTK's native kinetic scrolling.
+fn attach_smooth_wheel_scroll(scrolled: &gtk4::ScrolledWindow) -> Rc<RefCell<SmoothScrollState>> {
+    let state = Rc::new(RefCell::new(SmoothScrollState::default()));
+
+    let ctrl = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+    ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+
+    let st_scroll = state.clone();
+    let sw_weak = scrolled.downgrade();
+    ctrl.connect_scroll(move |ec, _dx, dy| {
+        let Some(sw) = sw_weak.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        // Only smooth discrete mouse wheel steps; let touchpad kinetic scrolling pass straight through
+        let is_discrete = ec
+            .current_event()
+            .and_then(|e| e.downcast::<gdk::ScrollEvent>().ok())
+            .map(|se| se.unit() == gdk::ScrollUnit::Wheel || se.direction() != gdk::ScrollDirection::Smooth)
+            .unwrap_or(dy.abs() >= 1.0);
+
+        if !is_discrete || dy.abs() < 0.01 {
+            st_scroll.borrow_mut().active = false;
+            return glib::Propagation::Proceed;
+        }
+
+        // Respect OS/GTK reduced-motion setting
+        let anim_enabled = gtk4::Settings::default()
+            .map(|s| s.is_gtk_enable_animations())
+            .unwrap_or(true);
+        if !anim_enabled {
+            return glib::Propagation::Proceed;
+        }
+
+        let vadj = sw.vadjustment();
+        let max_v = (vadj.upper() - vadj.page_size()).max(0.0);
+        let step = dy * 110.0; // crisp GNOME Files / PdfCraft step per wheel notch
+
+        let mut st = st_scroll.borrow_mut();
+        let base = if st.active { st.target } else { vadj.value() };
+        st.target = (base + step).clamp(0.0, max_v);
+
+        if !st.active {
+            st.active = true;
+            st.last_frame_us = 0;
+            let st_tick = st_scroll.clone();
+            sw.add_tick_callback(move |w, clock| {
+                let Some(sw) = w.downcast_ref::<gtk4::ScrolledWindow>() else {
+                    return glib::ControlFlow::Break;
+                };
+                let mut st = st_tick.borrow_mut();
+                if !st.active {
+                    return glib::ControlFlow::Break;
+                }
+                let now_us = clock.frame_time();
+                let dt = if st.last_frame_us == 0 {
+                    1.0 / 60.0
+                } else {
+                    ((now_us - st.last_frame_us) as f64 / 1_000_000.0).clamp(0.001, 0.05)
+                };
+                st.last_frame_us = now_us;
+
+                let vadj = sw.vadjustment();
+                let cur = vadj.value();
+                let diff = st.target - cur;
+                if diff.abs() < 0.5 {
+                    vadj.set_value(st.target);
+                    st.active = false;
+                    return glib::ControlFlow::Break;
+                }
+                // Critically smooth exponential ease-out synced directly to GTK FrameClock VSync
+                let alpha = 1.0 - (-dt / 0.080).exp();
+                vadj.set_value(cur + diff * alpha);
+                glib::ControlFlow::Continue
+            });
+        }
+        glib::Propagation::Stop
+    });
+
+    scrolled.add_controller(ctrl);
+    state
 }
 
 fn build_column_view(selection: &gtk4::MultiSelection) -> gtk4::ColumnView {
@@ -634,8 +758,38 @@ fn build_column_view(selection: &gtk4::MultiSelection) -> gtk4::ColumnView {
     let time_col = make_text_column("Time", 56, 0.0, true, |d| d.time_label);
     cv.append_column(&time_col);
 
-    // 6. Size
-    let size_col = make_text_column("Size", 86, 1.0, true, |d| d.size_label);
+    // 6. Size (live property-bound to FileObject::size-label so async folder sizes update in-place with ZERO scroll jumps!)
+    let size_factory = gtk4::SignalListItemFactory::new();
+    size_factory.connect_setup(|_, li| {
+        let li = li.downcast_ref::<gtk4::ListItem>().unwrap();
+        let lbl = gtk4::Label::new(None);
+        lbl.set_xalign(1.0);
+        lbl.add_css_class("mono-dim");
+        li.set_child(Some(&lbl));
+    });
+    size_factory.connect_bind(|_, li| {
+        let li = li.downcast_ref::<gtk4::ListItem>().unwrap();
+        let obj = li.item().and_downcast::<FileObject>().unwrap();
+        let lbl = li.child().and_downcast::<gtk4::Label>().unwrap();
+        let binding = obj
+            .bind_property("size-label", &lbl, "label")
+            .sync_create()
+            .build();
+        unsafe {
+            li.set_data("size-bind", binding);
+        }
+    });
+    size_factory.connect_unbind(|_, li| {
+        let li = li.downcast_ref::<gtk4::ListItem>().unwrap();
+        unsafe {
+            if let Some(binding) = li.steal_data::<glib::Binding>("size-bind") {
+                binding.unbind();
+            }
+        }
+    });
+    let size_col = gtk4::ColumnViewColumn::new(Some("Size"), Some(size_factory));
+    size_col.set_fixed_width(86);
+    size_col.set_resizable(true);
     cv.append_column(&size_col);
 
     cv
