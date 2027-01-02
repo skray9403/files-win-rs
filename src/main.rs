@@ -75,7 +75,7 @@ struct AppController {
     tabs: Vec<TabRecord>,
     terminal: Option<ConPtyTerminal>,
     file_ops: FileOpsQueue,
-    thumbs: ThumbnailService,
+    thumbs: Rc<RefCell<ThumbnailService>>,
     thumb_cache: Rc<RefCell<HashMap<PathBuf, gdk::MemoryTexture>>>,
     dir_sizes: Rc<RefCell<HashMap<PathBuf, u64>>>,
     quicklook_pic: Option<(PathBuf, gtk4::Picture)>,
@@ -121,7 +121,7 @@ fn main() -> glib::ExitCode {
         .build();
 
     app.connect_activate(build_ui);
-    app.run()
+    app.run_with_args::<&str>(&[])
 }
 
 fn build_ui(app: &adw::Application) {
@@ -153,7 +153,7 @@ fn build_ui(app: &adw::Application) {
 
     let (ui_tx, ui_rx) = async_channel::unbounded::<UiEvent>();
     let file_ops = FileOpsQueue::new(ui_tx.clone());
-    let thumbs = ThumbnailService::new(ui_tx.clone());
+    let thumbs = Rc::new(RefCell::new(ThumbnailService::new(ui_tx.clone())));
     let thumb_cache: Rc<RefCell<HashMap<PathBuf, gdk::MemoryTexture>>> =
         Rc::new(RefCell::new(HashMap::new()));
     let dir_sizes: Rc<RefCell<HashMap<PathBuf, u64>>> = Rc::new(RefCell::new(HashMap::new()));
@@ -1032,9 +1032,9 @@ fn create_wired_pane(ctrl: &Rc<RefCell<AppController>>, dir: PathBuf, is_right: 
         (b.thumb_cache.clone(), b.dir_sizes.clone(), b.file_ops.clone())
     };
 
-    let c_thumb = ctrl.clone();
+    let thumbs_rc = ctrl.borrow().thumbs.clone();
     let on_thumb: Rc<dyn Fn(PathBuf, u32)> = Rc::new(move |p, sz| {
-        c_thumb.borrow_mut().thumbs.request(p, sz, false);
+        thumbs_rc.borrow_mut().request(p, sz, false);
     });
 
     let on_drop: Rc<dyn Fn(Vec<PathBuf>, PathBuf, bool)> = Rc::new(move |srcs, dest, is_move| {
@@ -1171,9 +1171,10 @@ fn open_new_tab(ctrl: &Rc<RefCell<AppController>>, dir: PathBuf) {
         .map(|s| s.to_string())
         .unwrap_or_else(|| dir.to_string_lossy().into_owned());
 
-    let page = ctrl.borrow().tab_view.append(&paned);
+    let tv = ctrl.borrow().tab_view.clone();
+    let page = tv.append(&paned);
     page.set_title(&title);
-    ctrl.borrow().tab_view.set_selected_page(&page);
+    tv.set_selected_page(&page);
 
     ctrl.borrow_mut().tabs.push(TabRecord {
         page,
@@ -1911,7 +1912,7 @@ fn refresh_info_panel(ctrl: &Rc<RefCell<AppController>>) {
         if !d.is_dir && thumbnails::is_thumb_candidate(&d.path) {
             let p = d.path.clone();
             drop(b);
-            ctrl.borrow_mut().thumbs.request(p, 256, false);
+            ctrl.borrow().thumbs.borrow_mut().request(p, 256, false);
         }
     }
 }
