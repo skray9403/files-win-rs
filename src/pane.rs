@@ -56,6 +56,7 @@ pub struct FilePane {
     pub dir_sizes: Rc<RefCell<HashMap<PathBuf, u64>>>,
     list_scroll_anim: Rc<RefCell<SmoothScrollState>>,
     grid_scroll_anim: Rc<RefCell<SmoothScrollState>>,
+    nav_anim: Rc<RefCell<Option<adw::TimedAnimation>>>,
 }
 
 impl FilePane {
@@ -70,7 +71,6 @@ impl FilePane {
         root.set_hexpand(true);
         root.set_vexpand(true);
 
-        // Archive banner (hidden unless browsing inside .zip/.7z/.rar/.tar)
         let archive_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         archive_bar.set_margin_top(6);
         archive_bar.set_margin_bottom(6);
@@ -124,7 +124,7 @@ impl FilePane {
         stack.set_hexpand(true);
         stack.set_vexpand(true);
         stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
-        stack.set_transition_duration(150);
+        stack.set_transition_duration(200);
         stack.add_named(&list_scroll, Some("list"));
         stack.add_named(&grid_scroll, Some("grid"));
         stack.add_named(&status_page, Some("status"));
@@ -141,7 +141,6 @@ impl FilePane {
             watcher: None,
         }));
 
-        // Native GTK 4 DropTarget for dragging files from Windows Explorer into this pane
         let drop_target = gtk4::DropTarget::new(
             gdk::FileList::static_type(),
             gdk::DragAction::COPY | gdk::DragAction::MOVE,
@@ -186,6 +185,7 @@ impl FilePane {
             dir_sizes,
             list_scroll_anim,
             grid_scroll_anim,
+            nav_anim: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -213,17 +213,18 @@ impl FilePane {
         self.list_scroll.vadjustment().set_value(0.0);
         self.grid_scroll.vadjustment().set_value(0.0);
 
-        // Subtle GNOME Files-style crossfade on folder change (automatically skipped if animations disabled)
+        // Keep the TimedAnimation alive in nav_anim so GTK never cancels it prematurely
         let target = adw::PropertyAnimationTarget::new(&self.stack, "opacity");
         let anim = adw::TimedAnimation::builder()
             .widget(&self.stack)
-            .value_from(0.35)
+            .value_from(0.0)
             .value_to(1.0)
-            .duration(140)
+            .duration(200)
             .easing(adw::Easing::EaseOutCubic)
             .target(&target)
             .build();
         anim.play();
+        *self.nav_anim.borrow_mut() = Some(anim);
     }
 
     pub fn navigate(
@@ -528,7 +529,6 @@ impl FilePane {
         }
     }
 
-    /// Updates folder sizes strictly in-place via `FileObject::set_dir_size` (GObject property notify) — ZERO list-model invalidations and ZERO scroll jumps!
     pub fn update_dir_sizes(&self, batch: &[(PathBuf, u64)]) {
         if batch.is_empty() {
             return;
@@ -542,6 +542,18 @@ impl FilePane {
                     if let Some(&sz) = map.get(&d.path) {
                         obj.set_dir_size(sz);
                     }
+                }
+            }
+        }
+    }
+
+    pub fn notify_thumb_ready(&self, path: &PathBuf) {
+        let n = self.store.n_items();
+        for i in 0..n {
+            if let Some(obj) = self.store.item(i).and_downcast::<FileObject>() {
+                if obj.data().path == *path {
+                    obj.bump_thumb_rev();
+                    break;
                 }
             }
         }
@@ -583,7 +595,6 @@ impl FilePane {
 }
 
 /// Frame-clock synced smooth wheel scrolling for Windows discrete mouse wheels.
-/// High-resolution Precision Touchpad gestures pass straight through to GTK's native kinetic scrolling.
 fn attach_smooth_wheel_scroll(scrolled: &gtk4::ScrolledWindow) -> Rc<RefCell<SmoothScrollState>> {
     let state = Rc::new(RefCell::new(SmoothScrollState::default()));
 
@@ -596,29 +607,26 @@ fn attach_smooth_wheel_scroll(scrolled: &gtk4::ScrolledWindow) -> Rc<RefCell<Smo
         let Some(sw) = sw_weak.upgrade() else {
             return glib::Propagation::Proceed;
         };
-        // Only smooth discrete mouse wheel steps; let touchpad kinetic scrolling pass straight through
-        let is_discrete = ec
-            .current_event()
-            .and_then(|e| e.downcast::<gdk::ScrollEvent>().ok())
-            .map(|se| se.unit() == gdk::ScrollUnit::Wheel || se.direction() != gdk::ScrollDirection::Smooth)
-            .unwrap_or(dy.abs() >= 1.0);
-
-        if !is_discrete || dy.abs() < 0.01 {
-            st_scroll.borrow_mut().active = false;
+        if dy.abs() < 0.001 {
             return glib::Propagation::Proceed;
         }
 
-        // Respect OS/GTK reduced-motion setting
-        let anim_enabled = gtk4::Settings::default()
-            .map(|s| s.is_gtk_enable_animations())
-            .unwrap_or(true);
-        if !anim_enabled {
+        // On Windows, discrete mouse wheel emits ScrollUnit::Wheel or integer dy (~±1.0);
+        // Precision Touchpad emits ScrollUnit::Surface with fractional deltas.
+        let is_touchpad = ec
+            .current_event()
+            .and_then(|e| e.downcast::<gdk::ScrollEvent>().ok())
+            .map(|se| se.unit() == gdk::ScrollUnit::Surface)
+            .unwrap_or(false);
+
+        if is_touchpad {
+            st_scroll.borrow_mut().active = false;
             return glib::Propagation::Proceed;
         }
 
         let vadj = sw.vadjustment();
         let max_v = (vadj.upper() - vadj.page_size()).max(0.0);
-        let step = dy * 110.0; // crisp GNOME Files / PdfCraft step per wheel notch
+        let step = dy * 115.0;
 
         let mut st = st_scroll.borrow_mut();
         let base = if st.active { st.target } else { vadj.value() };
@@ -652,8 +660,7 @@ fn attach_smooth_wheel_scroll(scrolled: &gtk4::ScrolledWindow) -> Rc<RefCell<Smo
                     st.active = false;
                     return glib::ControlFlow::Break;
                 }
-                // Critically smooth exponential ease-out synced directly to GTK FrameClock VSync
-                let alpha = 1.0 - (-dt / 0.080).exp();
+                let alpha = 1.0 - (-dt / 0.085).exp();
                 vadj.set_value(cur + diff * alpha);
                 glib::ControlFlow::Continue
             });
@@ -672,7 +679,7 @@ fn build_column_view(selection: &gtk4::MultiSelection) -> gtk4::ColumnView {
     cv.set_show_column_separators(false);
     cv.set_enable_rubberband(true);
 
-    // 1. Name (Icon + Color Tag Dot + Label)
+    // 1. Name
     let name_factory = gtk4::SignalListItemFactory::new();
     name_factory.connect_setup(|_, li| {
         let li = li.downcast_ref::<gtk4::ListItem>().unwrap();
@@ -726,7 +733,7 @@ fn build_column_view(selection: &gtk4::MultiSelection) -> gtk4::ColumnView {
     let type_col = make_text_column("Type", 64, 0.5, true, |d| d.type_label);
     cv.append_column(&type_col);
 
-    // 3. Age (Color-coded pill)
+    // 3. Age pill
     let age_factory = gtk4::SignalListItemFactory::new();
     age_factory.connect_setup(|_, li| {
         let li = li.downcast_ref::<gtk4::ListItem>().unwrap();
@@ -758,7 +765,7 @@ fn build_column_view(selection: &gtk4::MultiSelection) -> gtk4::ColumnView {
     let time_col = make_text_column("Time", 56, 0.0, true, |d| d.time_label);
     cv.append_column(&time_col);
 
-    // 6. Size (live property-bound to FileObject::size-label so async folder sizes update in-place with ZERO scroll jumps!)
+    // 6. Size (property-bound)
     let size_factory = gtk4::SignalListItemFactory::new();
     size_factory.connect_setup(|_, li| {
         let li = li.downcast_ref::<gtk4::ListItem>().unwrap();
@@ -834,48 +841,96 @@ fn build_grid_view(
         let li = li.downcast_ref::<gtk4::ListItem>().unwrap();
         let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         vbox.add_css_class("grid-tile");
-        vbox.set_size_request(112, 114);
+        vbox.set_size_request(116, 118);
         vbox.set_halign(gtk4::Align::Center);
 
-        let img = gtk4::Image::new();
-        img.set_pixel_size(64);
-        img.set_size_request(76, 68);
+        // Stack between crisp aspect-preserving Picture (thumbnail) and symbolic Image (fallback/folder)
+        let media = gtk4::Stack::new();
+        media.set_size_request(88, 72);
+        media.set_halign(gtk4::Align::Center);
+        media.set_transition_type(gtk4::StackTransitionType::Crossfade);
+        media.set_transition_duration(120);
+
+        let icon = gtk4::Image::new();
+        icon.set_pixel_size(56);
+        let pic = gtk4::Picture::new();
+        pic.set_can_shrink(true);
+        pic.set_content_fit(gtk4::ContentFit::Contain);
+        pic.set_size_request(88, 72);
+
+        media.add_named(&icon, Some("icon"));
+        media.add_named(&pic, Some("pic"));
 
         let lbl = gtk4::Label::new(None);
         lbl.set_max_width_chars(14);
         lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
         lbl.set_justify(gtk4::Justification::Center);
 
-        vbox.append(&img);
+        vbox.append(&media);
         vbox.append(&lbl);
         li.set_child(Some(&vbox));
     });
 
+    let tc_bind = thumb_cache.clone();
     factory.connect_bind(move |_, li| {
         let li = li.downcast_ref::<gtk4::ListItem>().unwrap();
         let obj = li.item().and_downcast::<FileObject>().unwrap();
         let d = obj.data();
         let vbox = li.child().and_downcast::<gtk4::Box>().unwrap();
-        let img = vbox.first_child().and_downcast::<gtk4::Image>().unwrap();
-        let lbl = img.next_sibling().and_downcast::<gtk4::Label>().unwrap();
+        let media = vbox.first_child().and_downcast::<gtk4::Stack>().unwrap();
+        let lbl = media.next_sibling().and_downcast::<gtk4::Label>().unwrap();
+        let icon = media.child_by_name("icon").and_downcast::<gtk4::Image>().unwrap();
+        let pic = media.child_by_name("pic").and_downcast::<gtk4::Picture>().unwrap();
+
+        icon.set_icon_name(Some(&d.icon_name));
+        if d.is_dir {
+            icon.add_css_class("folder-icon");
+        } else {
+            icon.remove_css_class("folder-icon");
+        }
 
         if !d.is_dir && thumbnails::is_thumb_candidate(&d.path) {
-            if let Some(tex) = thumb_cache.borrow().get(&d.path) {
-                img.set_paintable(Some(tex));
-                img.remove_css_class("folder-icon");
+            if let Some(tex) = tc_bind.borrow().get(&d.path) {
+                pic.set_paintable(Some(tex));
+                media.set_visible_child_name("pic");
             } else {
-                img.set_icon_name(Some(&d.icon_name));
-                on_request_thumb(d.path.clone(), 128);
+                pic.set_paintable(gdk::Paintable::NONE);
+                media.set_visible_child_name("icon");
+                on_request_thumb(d.path.clone(), 160);
             }
         } else {
-            img.set_icon_name(Some(&d.icon_name));
-            if d.is_dir {
-                img.add_css_class("folder-icon");
-            } else {
-                img.remove_css_class("folder-icon");
-            }
+            pic.set_paintable(gdk::Paintable::NONE);
+            media.set_visible_child_name("icon");
         }
         lbl.set_text(&d.name);
+
+        // Live in-place thumbnail update when background IShellItemImageFactory finishes (zero items_changed!)
+        let tc_sig = tc_bind.clone();
+        let p_sig = d.path.clone();
+        let media_w = media.downgrade();
+        let pic_w = pic.downgrade();
+        let sig_id = obj.connect_notify_local(Some("thumb-rev"), move |_, _| {
+            if let (Some(m), Some(p)) = (media_w.upgrade(), pic_w.upgrade()) {
+                if let Some(tex) = tc_sig.borrow().get(&p_sig) {
+                    p.set_paintable(Some(tex));
+                    m.set_visible_child_name("pic");
+                }
+            }
+        });
+        unsafe {
+            li.set_data("thumb-sig", sig_id);
+        }
+    });
+
+    factory.connect_unbind(|_, li| {
+        let li = li.downcast_ref::<gtk4::ListItem>().unwrap();
+        if let Some(obj) = li.item().and_downcast::<FileObject>() {
+            unsafe {
+                if let Some(sig_id) = li.steal_data::<glib::SignalHandlerId>("thumb-sig") {
+                    obj.disconnect(sig_id);
+                }
+            }
+        }
     });
 
     let gv = gtk4::GridView::new(Some(selection.clone()), Some(factory));

@@ -2,7 +2,7 @@ use crate::fs_win::{format_bytes, FileEntry};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default)]
@@ -34,6 +34,8 @@ mod imp {
         pub data: RefCell<FileRowData>,
         #[property(get, set)]
         pub size_label: RefCell<String>,
+        #[property(get, set)]
+        pub thumb_rev: Cell<u32>,
     }
 
     #[glib::object_subclass]
@@ -93,7 +95,6 @@ impl FileObject {
         self.imp().data.borrow().clone()
     }
 
-    /// Updates directory size in-place via GObject property notification—zero `items_changed`, zero scroll jump.
     pub fn set_dir_size(&self, bytes: u64) {
         let formatted = format_bytes(bytes);
         {
@@ -102,6 +103,10 @@ impl FileObject {
             d.size_label = formatted.clone();
         }
         self.set_size_label(formatted);
+    }
+
+    pub fn bump_thumb_rev(&self) {
+        self.set_thumb_rev(self.thumb_rev().wrapping_add(1));
     }
 }
 

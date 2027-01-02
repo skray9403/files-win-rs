@@ -103,6 +103,17 @@ pub fn is_thumb_candidate(path: &Path) -> bool {
     )
 }
 
+fn is_opaque_format(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some("jpg" | "jpeg" | "bmp" | "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "pdf")
+    )
+}
+
 pub fn is_code_or_text(path: &Path) -> bool {
     let ext = path
         .extension()
@@ -170,7 +181,7 @@ unsafe fn extract_shell_thumbnail(
         SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK
     };
     let hbmp: HBITMAP = factory.GetImage(sz, flags).ok()?;
-    let pix = hbitmap_to_bgra(hbmp);
+    let pix = hbitmap_to_bgra(hbmp, is_opaque_format(path));
     let _ = DeleteObject(HGDIOBJ(hbmp.0));
     pix.map(|(w, h, bgra)| ThumbPixels {
         path: path.to_path_buf(),
@@ -181,7 +192,7 @@ unsafe fn extract_shell_thumbnail(
     })
 }
 
-unsafe fn hbitmap_to_bgra(hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
+unsafe fn hbitmap_to_bgra(hbmp: HBITMAP, force_opaque: bool) -> Option<(u32, u32, Vec<u8>)> {
     let mut bmp = BITMAP::default();
     let got = GetObjectW(
         HGDIOBJ(hbmp.0),
@@ -197,7 +208,7 @@ unsafe fn hbitmap_to_bgra(hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
         bmiHeader: BITMAPINFOHEADER {
             biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: bmp.bmWidth,
-            biHeight: -bmp.bmHeight,
+            biHeight: -bmp.bmHeight, // top-down
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -222,8 +233,10 @@ unsafe fn hbitmap_to_bgra(hbmp: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
 
-    let any_alpha = buf.chunks_exact(4).any(|px| px[3] != 0);
-    if !any_alpha {
+    // Windows Shell returns BGRX (alpha=0) for many JPEGs/videos/PDFs, or straight BGRA for PNGs/ICOs.
+    // Force opaque alpha for opaque formats OR when the entire alpha channel is 0.
+    let all_zero_alpha = !buf.chunks_exact(4).any(|px| px[3] != 0);
+    if force_opaque || all_zero_alpha {
         for px in buf.chunks_exact_mut(4) {
             px[3] = 255;
         }

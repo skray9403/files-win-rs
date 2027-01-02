@@ -144,6 +144,9 @@ fn build_ui(app: &adw::Application) {
         );
     }
 
+    if let Some(gtk_settings) = gtk4::Settings::default() {
+        gtk_settings.set_gtk_enable_animations(true);
+    }
     let style_mgr = adw::StyleManager::default();
     style_mgr.set_color_scheme(if settings.dark_mode {
         adw::ColorScheme::ForceDark
@@ -924,7 +927,7 @@ fn handle_ui_event(ctrl: &Rc<RefCell<AppController>>, ev: UiEvent) {
             let tex = gdk::MemoryTexture::new(
                 pix.width as i32,
                 pix.height as i32,
-                gdk::MemoryFormat::B8g8r8a8Premultiplied,
+                gdk::MemoryFormat::B8g8r8a8,
                 &glib::Bytes::from_owned(pix.bgra),
                 (pix.width * 4) as usize,
             );
@@ -942,16 +945,21 @@ fn handle_ui_event(ctrl: &Rc<RefCell<AppController>>, ev: UiEvent) {
                 }
             }
             if !pix.is_quicklook {
-                if let Some(p) = active_pane(ctrl) {
-                    let n = p.store.n_items();
-                    for i in 0..n {
-                        if let Some(obj) = p.store.item(i).and_downcast::<file_obj::FileObject>() {
-                            if obj.data().path == pix.path {
-                                p.store.items_changed(i, 1, 1);
-                                break;
+                let panes: Vec<FilePane> = {
+                    let b = ctrl.borrow();
+                    b.tabs
+                        .iter()
+                        .flat_map(|t| {
+                            let mut v = vec![t.left.clone()];
+                            if let Some(r) = t.right.clone() {
+                                v.push(r);
                             }
-                        }
-                    }
+                            v
+                        })
+                        .collect()
+                };
+                for p in panes {
+                    p.notify_thumb_ready(&pix.path);
                 }
             }
         }
@@ -1049,38 +1057,44 @@ fn create_wired_pane(ctrl: &Rc<RefCell<AppController>>, dir: PathBuf, is_right: 
 
     let pane = FilePane::new(dir, thumb_cache, dir_sizes, on_thumb, on_drop);
 
-    // Track active pane on click/focus + right-click context menu
-    let attach_interactions = |widget: &gtk4::Widget| {
+    // Track active pane on click + reliable viewport-relative right-click context menu
+    {
         let c_focus = ctrl.clone();
-        let click_l = gtk4::GestureClick::builder().button(1).build();
+        let click_l = gtk4::GestureClick::builder()
+            .button(1)
+            .propagation_phase(gtk4::PropagationPhase::Capture)
+            .build();
         click_l.connect_pressed(move |_, _, _, _| {
             set_active_pane_side(&c_focus, is_right);
         });
-        widget.add_controller(click_l);
+        pane.root.add_controller(click_l);
 
         let c_rclick = ctrl.clone();
         let p_clone = pane.clone();
-        let click_r = gtk4::GestureClick::builder().button(3).build();
+        let click_r = gtk4::GestureClick::builder()
+            .button(3)
+            .propagation_phase(gtk4::PropagationPhase::Capture)
+            .build();
         click_r.connect_pressed(move |gesture, _, x, y| {
             set_active_pane_side(&c_rclick, is_right);
             let shift = gesture
                 .current_event_state()
                 .contains(gdk::ModifierType::SHIFT_MASK);
             if shift {
-                if let Some(obj) = p_clone.primary_selected() {
-                    let path = obj.data().path;
-                    if path.exists() {
-                        shell_ext::show_windows_shell_context_menu_at_cursor(&path);
-                        return;
-                    }
-                }
+                let target = p_clone
+                    .primary_selected()
+                    .map(|o| o.data().path)
+                    .filter(|p| p.exists())
+                    .unwrap_or_else(|| p_clone.dir());
+                shell_ext::show_windows_shell_context_menu_at_cursor(&target);
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                return;
             }
             show_pane_context_menu(&c_rclick, &p_clone, x, y);
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
         });
-        widget.add_controller(click_r);
-    };
-    attach_interactions(pane.column_view.upcast_ref());
-    attach_interactions(pane.grid_view.upcast_ref());
+        pane.root.add_controller(click_r);
+    }
 
     // Double-click / Enter activation
     {
@@ -1562,10 +1576,7 @@ fn show_pane_context_menu(
     y: f64,
 ) {
     let selected = pane.selected_objects();
-    let Some(first) = selected.first().cloned() else {
-        return;
-    };
-    let first_data = first.data();
+    let first_data = selected.first().map(|o| o.data());
     let paths: Vec<PathBuf> = selected.iter().map(|o| o.data().path).collect();
     let other_dir = other_pane_dir(ctrl);
 
@@ -1577,9 +1588,13 @@ fn show_pane_context_menu(
 
     let popover = gtk4::Popover::builder()
         .child(&pop_box)
+        .has_arrow(false)
         .pointing_to(&gdk::Rectangle::new(x as i32, y as i32, 1, 1))
         .build();
     popover.set_parent(&pane.root);
+    popover.connect_closed(|p| {
+        p.unparent();
+    });
 
     let add_item = |label: &str, f: Box<dyn Fn()>| {
         let btn = gtk4::Button::builder()
