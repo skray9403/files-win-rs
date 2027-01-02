@@ -49,7 +49,7 @@ jobs:
 
       - name: Bundle Portable GTK 4 + Libadwaita Distribution
         run: |
-          set -e
+          set -euo pipefail
           DIST="dist/files-win-rs"
           rm -rf dist
           mkdir -p "$DIST" "$DIST/share/glib-2.0/schemas" "$DIST/share/icons" "$DIST/lib/gdk-pixbuf-2.0/2.10.0/loaders" "$DIST/etc/fonts"
@@ -57,25 +57,34 @@ jobs:
           EXE="target/x86_64-pc-windows-gnu/release/files-win-rs.exe"
           cp "$EXE" "$DIST/files-win-rs.exe"
 
-          # Collect all transitive UCRT64 DLL dependencies
-          ntldd -R "$DIST/files-win-rs.exe" | grep -i '/ucrt64/bin/' | awk '{print $3}' | sort -u | while read -r dll; do
-            cp -u "$dll" "$DIST/"
-          done
+          copy_deps() {
+            ntldd -R "$1" 2>/dev/null | tr '\\' '/' | grep -i 'ucrt64/bin/' | awk '{print $3}' | sort -u | while read -r dll; do
+              u="$(cygpath -u "$dll")"
+              if [ -f "$u" ]; then
+                cp -u "$u" "$DIST/"
+              fi
+            done || true
+          }
+
+          copy_deps "$DIST/files-win-rs.exe"
 
           # SVG pixbuf loader + librsvg + GLib helpers
           for extra in librsvg-2-2.dll libxml2-2.dll libxml2-16.dll libwebp-7.dll libsharpyuv-0.dll gspawn-win64-helper.exe gspawn-win64-helper-console.exe gdbus.exe; do
             if [ -f "/ucrt64/bin/$extra" ]; then
               cp -u "/ucrt64/bin/$extra" "$DIST/"
+              copy_deps "/ucrt64/bin/$extra"
             fi
           done
-          cp -r /ucrt64/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll "$DIST/lib/gdk-pixbuf-2.0/2.10.0/loaders/" || true
-          for loader in "$DIST"/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll; do
-            ntldd -R "$loader" | grep -i '/ucrt64/bin/' | awk '{print $3}' | sort -u | while read -r dll; do
-              cp -u "$dll" "$DIST/"
-            done
+
+          for loader in /ucrt64/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll; do
+            if [ -f "$loader" ]; then
+              cp -u "$loader" "$DIST/lib/gdk-pixbuf-2.0/2.10.0/loaders/"
+              copy_deps "$loader"
+            fi
           done
+
           gdk-pixbuf-query-loaders > "$DIST/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
-          sed -i 's|C:/msys64/ucrt64/||g; s|C:\\\\msys64\\\\ucrt64\\\\||g' "$DIST/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+          sed -i 's|C:/msys64/ucrt64/||g; s|C:\\\\msys64\\\\ucrt64\\\\||g; s|/ucrt64/||g' "$DIST/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
 
           # GLib schemas, Adwaita + Hicolor icons, Fontconfig
           cp /ucrt64/share/glib-2.0/schemas/*.xml "$DIST/share/glib-2.0/schemas/" || true
@@ -84,8 +93,9 @@ jobs:
           cp -r /ucrt64/share/icons/hicolor "$DIST/share/icons/"
           cp -r /ucrt64/etc/fonts/* "$DIST/etc/fonts/"
 
+          echo "Bundle summary:"
           du -sh "$DIST"
-          ls -1 "$DIST"/*.dll | wc -l
+          echo "DLL count: $(ls -1 "$DIST"/*.dll | wc -l)"
 
       - name: Zip Portable Bundle
         shell: pwsh
